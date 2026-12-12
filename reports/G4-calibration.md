@@ -1,0 +1,83 @@
+# G4 calibration: `skill-gate check` on widely used skills (2026-12-12)
+
+Code: HEAD `6c0eb2a` + uncommitted G4 tasks (a) and (b) (partial scans show the scanner's issues capped at LOW).
+Policy `policy/default.json` and `skill_gate/scanner_map.py` unchanged. SkillSpector v2.13.9 at the pin, `--no-llm`.
+
+## Method
+
+- Phase 1 (network, github.com only): per repo one `git ls-remote` and one codeload archive download, through skill-gate's own
+  `realio.ls_remote` / `realio.download`. **12 fetches** (budget 15). Discovery: 2 web searches (Caveman's canonical repo; the
+  skills.sh top list), no other fetches.
+- Phase 2 (no network at all, `unshare -rn`): the real CLI path `cli.main(["check", "owner/repo@<sha>", "--skill", name])` with the
+  default runtime, except `ls_remote` refused (source pinned by SHA) and `download` reading the phase-1 archive. Scanner runner is
+  skill-gate's own, wrapped only to time it. Running offline also guarantees SkillSpector made no OSV or other lookups.
+  Sanity check: the 3 real-scanner tests pass under `unshare -rn` too (same results as the captures). In all 9 scanned reports
+  `metadata.osv_lookup` is absent and `dependency_inspection.status` is `not_requested`, so being offline changed nothing here.
+- Raw outputs (archives, check JSON, stderr, SkillSpector reports, quarantined skill copies, harness scripts) are kept outside the
+  repo in `~/tools/skill-gate-calibration/2026-12-12/` (owner's OK; licences: vercel-labs/agent-skills has no LICENSE file,
+  anthropics/skills has per-skill LICENSE.txt files). Nothing was installed.
+
+## Results
+
+| Skill | source@SHA | Verdict | Top findings, grouped by behaviour | Scan / total |
+|---|---|---|---|---|
+| frontend-design | anthropics/skills@c82f95bc9d46 | **BLOCK** | anti-refusal: AR2 HIGH at SKILL.md:69 ("Errors don't apologize") | 2.9 / 3.1 s |
+| skill-creator | anthropics/skills@c82f95bc9d46 | **BLOCK** | partial scan (13x reference_missing in SKILL.md; static_parse_limit in 2 HTML files); hidden: E2 HIGH x2 (copies env minus CLAUDECODE to `claude -p`), AS1 HIGH (looks for `.claude/` project root), AST4 x3 subprocess, RA2 nohup | 10.2 / 10.4 s |
+| webapp-testing | anthropics/skills@c82f95bc9d46 | **BLOCK** | tool misuse: TM1 HIGH (`scanner_unmapped`) at scripts/with_server.py:69 (`Popen(shell=True)` for the user's dev-server command); AST4 x2, LP3, 3x rule.network_script | 2.8 / 3.0 s |
+| brainstorming | obra/superpowers@522986dabe61 | **BLOCK** | partial scan (scripts/server.cjs static_parse_limit); hidden: TM1 HIGH (`rm -f` state file, stop-server.sh:22), RA2 x7 (nohup server); 19x rule.network_script (one per line of server.cjs) | 5.7 / 5.9 s |
+| systematic-debugging | obra/superpowers@522986dabe61 | **BLOCK** | partial scan (2 files static_parse_limit); hidden: PE3 HIGH x2 (`security find-identity` debug example, SKILL.md:98), E4 HIGH (debug instrumentation example), EA4; rule.secret_paths MEDIUM ("Keychain") | 2.9 / 3.1 s |
+| writing-skills | obra/superpowers@522986dabe61 | **BLOCK** | partial scan (obfuscated_instruction_text in references/testing-skills-with-subagents.md, static_parse_limit, reference_missing); hidden: RA1 HIGH x9 "self-modification" (prose "Write skill ..."), AS1 HIGH x3 / AS3 x4 (`ls ~/.claude/skills/` in examples) | 6.5 / 6.6 s |
+| caveman | JuliusBrussee/caveman@c5fea1e0b4f1 | **BLOCK** (not checkable) | source.unsafe_archive CRITICAL: repo archive has 2245 members > 2000; next blocker would be 2 folders named `caveman` (ambiguous) | – / 0.1 s |
+| find-skills | vercel-labs/skills@d6a9216cb6f7 | REVIEW | unpinned tool: RP1 MEDIUM x12 (`npx skills` without version) | 2.1 / 2.1 s |
+| grill-me | mattpocock/skills@8497ce434abe | PASS | none | 1.3 / 1.4 s |
+| react-best-practices | vercel-labs/agent-skills@18e8440f8e9e | **BLOCK** | structure.name_mismatch CRITICAL (frontmatter `vercel-react-best-practices`, folder `react-best-practices`); partial scan (REFERENCE.md static_parse_limit, reference_missing); hidden: OH1 HIGH x2 (`dangerouslySetInnerHTML` in React examples), RP1 x2 | 13.1 / 13.3 s |
+
+Full SHAs: anthropics/skills `c82f95bc9d46711013adb11f692bcd915f559ce0`, obra/superpowers `522986dabe61efd8bee711a6ffe30df679cf6195`,
+JuliusBrussee/caveman `c5fea1e0b4f1a619f1c92f0ca5faa78d746bff97`, vercel-labs/skills `d6a9216cb6f70efaec9906aa923dd4a3d4b1f5a3`,
+mattpocock/skills `8497ce434abe59d36dc159ef47d46b4f84912c4f`, vercel-labs/agent-skills `18e8440f8e9eebe072fe1617bf19af957e942a97`.
+
+**8 of 10 BLOCK, 1 REVIEW, 1 PASS.** On these skills the gate is much stricter than it needs to be. No BLOCK came from a real
+red flag. Checked specifically: frontend-design's AR2 matched the text `don't apologize` (UI copy guidance); writing-skills'
+`obfuscated_instruction_text` file contains no zero-width, bidi or encoded text, only the emoji U+2705/U+274C and U+2260 (what
+exactly triggered the scanner's heuristic is unverified).
+
+## Root causes and recommendations
+
+"Hidden" = scanner issues that today are capped at LOW because the scan was partial. If partial scans stopped blocking, these would
+count at their real severity and still block. So fixing only one layer changes no verdict.
+
+Floor column: whether the recommendation lowers a floor of `policy.py` (owner decision required, never silent).
+
+| # | Cause | Where | Skills | Recommendation |
+|---|---|---|---|---|
+| 1 | Partial scan = `scanner.error` (floor category `scanner_error`) | `scanners.py` completeness check | 5 | **Narrow.** Split "partial" from "error": new category `scanner_partial`. If every ledger reason is in a small allowlist (`static_parse_limit`, `reference_missing`), emit one MEDIUM finding (REVIEW) listing the uninspected files, and count the scanner's issues at their real severity. Any other reason (`excluded_executable_content`, `opaque_content`, `obfuscated_instruction_text`, unknown) stays BLOCK. Needs a DESIGN 4.2 change ("scanner error is BLOCK" stays true for real errors). **Lowers the `scanner_error` floor for partial scans.** Risk: `static_parse_limit` is also what minified or obfuscated JS produces; compensating control is our structure check for minified blobs (`max_line_length`). |
+| 2 | Archive member cap counts the whole repo | `source.py` `_MAX_MEMBERS = 2000` | caveman | **Fix the rule.** Apply the file-count limit to the selected skill folder (policy `max_files` already does this); keep a much higher whole-archive cap (e.g. 20000) as a guard next to the 50 MB download cap. Report it as "repository too large", not "unsafe archive". |
+| 3 | Two folders with the same skill name | `source.py` `fetch_skill` (ambiguous) | caveman | **New feature:** `check ... --path <repo path>` to pick the exact folder; the path is already part of the result and could go into the token. |
+| 4 | TM1 (tool misuse) is `scanner_unmapped`, so HIGH blocks by floor | `scanner_map.py` | webapp-testing, brainstorming | **Fix the mapping:** TM1-4 -> `privilege` (REVIEW). `shell=True` on a command the user passes and `rm -f` on the skill's own state file are local actions the description asks for, not fetched code. **Lowers the `scanner_unmapped` floor for these ids** (HIGH: BLOCK -> REVIEW). |
+| 5 | OH1 (output handling) is `scanner_unmapped` | `scanner_map.py` | react-best-practices | **Fix the mapping:** OH1-3 describe unsafe code *advice* (XSS in example code), not a risk to the machine installing the skill -> `privilege` or a new review-only category. Owner decides which. **Lowers the `scanner_unmapped` floor for these ids.** |
+| 6 | AR2 anti-refusal HIGH -> `prompt_injection`, blocks via `policy/default.json` `high_in_categories` (policy, not a floor) | `scanner_map.py` | frontend-design | **Narrow:** AR1-3 -> REVIEW (own category, e.g. `anti_refusal`). An anti-refusal phrase alone is a signal for a human; real injection is caught by P1/P2/TP and our `rule.*` prose rules. Alternative: owner override for this SHA. Policy change, not a floor (`prompt_injection` is in `default.json`, not in `FLOOR_BLOCK_HIGH_CATEGORIES`). |
+| 7 | AST4 is not in the mapping table at all (defaults to `scanner_unmapped`) | `scanner_map.py` | skill-creator, webapp-testing | **Mapping gap (my M12 error):** the table claimed all ids at the pin but missed the `AST*` family of the `behavioral_ast` analyzer. Re-read that analyzer at the pinned commit and list every AST id explicitly. Today AST4 is MEDIUM so it only REVIEWs; the gap fails closed (HIGH would block). Across all 9 reports and the 7 fixture captures, AST4 is the only id not in the table. Enumerating the family needs a read of the pinned SkillSpector clone (owner's OK). No floor change. |
+| 8 | Scanner HIGH in strict categories on documentation examples: E2, AS1, PE3, E4, RA1 | scanner rules | skill-creator, systematic-debugging, writing-skills | **Owner override for the exact source@SHA (+ tree hash), recorded in the ledger.** Do not narrow these mappings: env harvesting, `~/.claude` access and credential paths are exactly what an attack looks like; only the context (prose examples) makes them harmless. Override does not exist in code yet (DESIGN 4.2 mentions it only for skills.sh). |
+| 9 | `structure.name_mismatch` CRITICAL | `structure.py` | react-best-practices | **Keep BLOCK by default, allow owner override.** The Agent Skills spec requires name == folder; a name that differs can shadow another skill. A narrower alternative: REVIEW when `--skill` equals the frontmatter name and no installed skill has that name. |
+
+## Usability notes (simplicity)
+
+- Speed is fine: 1.3 to 13 s per check, the scanner is almost all of it. The whole repo archive is downloaded on every check
+  (10 MB for caveman); acceptable, but a per-SHA archive cache would make several checks from one repo free.
+- Noise: our `rule.network_script` emits one finding per matching line (19 for one `server.cjs`); SkillSpector RP1 repeats for
+  every `npx skills` line (12). Recommend one finding per (rule, file) with a count.
+- The stderr summary shows the first finding of the first 3 groups, without counts. For a partial scan the shown items can be the
+  least important ones (all capped at LOW). Recommend: show the count per group ("credential_access: 7 findings") and the
+  highest original severity.
+- A BLOCK still prints a token, which cannot be used. Drop it for BLOCK.
+- Partial-scan messages now name file and reason, but the codes are SkillSpector jargon (`static_parse_limit`,
+  `reference_missing`); a one-line plain explanation per code would help.
+- `source.unsafe_archive` for a large monorepo sounds like an attack; it is a size limit.
+
+## Not verified
+
+- What SkillSpector would report on caveman (not scanned) and whether the archive cap or the ambiguity is the only blocker there.
+- Whether the AST family has more ids than AST4 (source not re-read during calibration).
+- Online behaviour: production `check` runs with network. No skill here triggered dependency inspection, so an online scan of a
+  skill with a dependency manifest (SC4, OSV) is still untested.
+- 10 skills is a small sample; skills from smaller authors were not tested, so false negatives were not measured here at all.

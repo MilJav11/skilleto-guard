@@ -105,3 +105,19 @@ c. **Calibration on real trusted skills** (owner picks the skills; network only 
    verdicts, findings and `is_complete`. Goal: measure false positives of our rules and of the mapping (especially rules mapped to
    `scanner_unmapped`, which block at HIGH) before G5. Do not change the mapping or the policy from the results without the owner;
    report each disagreement with a recommendation. Store any captured reports only if the skills' licences allow it.
+
+## Status after tasks a, b, c (2026-12-12, not committed yet)
+
+- (a) DESIGN 4.1 step 2: four lines on why `structure.symlink_escape` and the tar `data` filter stay mandatory (owner reviews the text).
+- (b) Partial scans: `scanner.error` (CRITICAL) first, then the scanner's issues capped at LOW with
+  "partial scan, not counted, scanner severity <SEV>: ..."; the error message names up to 5 `path: reason_code` pairs (max 400 chars).
+  Every other fail-closed rule stays error-only; a version mismatch stays `scanner.unpinned` only. Mistral run g4-b-a: exit 0,
+  all tests passed on the first run. One Claude review fix (1 line + 1 test): cap the whole message at 400 characters, since
+  reason codes were not cut. Mutation checks: 11 distinct mutations, all caught after two tests were tightened (dedupe and the
+  5-reason limit first survived; the 80-character path cut needed its own test). Tests: 297 OK, 3 skipped; with
+  `SKILL_GATE_REAL_SCANNER=1` 3/3 OK (also under `unshare -rn`).
+- Correction to M12 (section "Done", item 1): the mapping does NOT cover every id at the pin. Calibration hit `AST4`
+  (behavioral_ast analyzer, "subprocess module call"), which is not in `RULE_CATEGORIES`. It fails closed (unknown id ->
+  `scanner_unmapped`, HIGH blocks, MEDIUM reviews). The full AST family has not been enumerated; `scanner_map.py` is unchanged.
+- (c) Calibration: `reports/G4-calibration.md`. 8 of 10 widely used skills BLOCK, none for a real red flag. Recommendations
+  there wait for the owner; mapping and policy were not changed.

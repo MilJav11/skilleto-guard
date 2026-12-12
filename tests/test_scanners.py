@@ -10,6 +10,7 @@ import subprocess
 import unittest
 from pathlib import Path
 
+from skill_gate.policy import evaluate
 from skill_gate.scanners import run_skillspector, skillspector_argv
 from tests.helpers import (
     PINNED_IDENTITY, REAL_EXPECTED, FakeScanner, TempDirTest, default_policy, real_exit_code, real_report, skillspector_issue, skillspector_report,
@@ -133,6 +134,11 @@ class RealReportTest(ScannerTestCase):
     def test_partial_reasons_are_named(self):
         result = self.run_with(FakeScanner(real_report("binary-blob"), exit_code=1))
         self.assertIn("not complete", result.findings[0].message)
+        # The ledger reasons tell the owner which file made the scan partial.
+        self.assertIn("data.bin", result.findings[0].message)
+        self.assertIn("excluded_executable_content", result.findings[0].message)
+        symlink = self.run_with(FakeScanner(real_report("symlink-escape")))
+        self.assertIn("referenced_uninspected", symlink.findings[0].message)
 
     def test_captured_shape(self):
         # Pins the facts the adapter relies on, so a changed capture is noticed.
@@ -165,8 +171,12 @@ class FailClosedTest(ScannerTestCase):
             "execution_successful missing": edit(drop("execution_successful")),
             "execution_successful truthy string": edit(lambda r: r.update(execution_successful="true")),
             "completeness missing": edit(drop("analysis_completeness")),
-            "completeness partial": edit(lambda r: r["analysis_completeness"].update(is_complete=False, status="partial")),
             "completeness empty": edit(lambda r: r.update(analysis_completeness={})),
+            "completeness not an object": edit(lambda r: r.update(analysis_completeness=[False])),
+            "is_complete missing": edit(lambda r: r["analysis_completeness"].pop("is_complete")),
+            "is_complete string": edit(lambda r: r["analysis_completeness"].update(is_complete="false")),
+            "is_complete null": edit(lambda r: r["analysis_completeness"].update(is_complete=None)),
+            "is_complete zero": edit(lambda r: r["analysis_completeness"].update(is_complete=0)),
             "metadata missing": edit(drop("metadata")),
             "llm requested": edit(lambda r: r["metadata"].update(llm_requested=True)),
             "llm_requested missing": edit(lambda r: r["metadata"].pop("llm_requested")),
@@ -186,6 +196,36 @@ class FailClosedTest(ScannerTestCase):
             "real partial scan": real_report("symlink-escape"),
             "top-level list": [],
         }
+
+    def partial(self, fn=None):
+        report = copy.deepcopy(real_report("binary-blob"))
+        if fn is not None:
+            fn(report)
+        return report
+
+    def bad_partial_reports(self):
+        # A partial report that is also broken in any other way shows nothing but the error.
+        return {
+            "partial and execution_successful false": self.partial(lambda r: r.update(execution_successful=False)),
+            "partial and llm requested": self.partial(lambda r: r["metadata"].update(llm_requested=True)),
+            "partial and metadata missing": self.partial(lambda r: r.pop("metadata")),
+            "partial and suppressed_count 1": self.partial(lambda r: r.update(suppressed_count=1)),
+            "partial and suppressed entry": self.partial(
+                lambda r: r.update(suppressed=[skillspector_issue("E4", "HIGH", suppressed=True)])),
+            "partial and issues not a list": self.partial(lambda r: r.update(issues={})),
+            "partial and issue without id": self.partial(lambda r: r["issues"][0].pop("id")),
+            "partial and issue with bad severity": self.partial(lambda r: r["issues"][1].update(severity="severe")),
+            "partial and issue not an object": self.partial(lambda r: r["issues"].append("P1")),
+        }
+
+    def test_bad_partial_reports_are_scanner_errors_only(self):
+        for label, report in self.bad_partial_reports().items():
+            with self.subTest(report=label):
+                self.assert_single(self.run_with(FakeScanner(report, exit_code=1)), "scanner.error")
+
+    def test_partial_report_with_wrong_version_is_unpinned_only(self):
+        report = self.partial(lambda r: r["metadata"].update(skillspector_version="2.13.8"))
+        self.assert_single(self.run_with(FakeScanner(report, exit_code=1)), "scanner.unpinned")
 
     def test_bad_reports_are_scanner_errors(self):
         for label, report in self.bad_reports().items():
@@ -221,6 +261,93 @@ class FailClosedTest(ScannerTestCase):
                 return 0, "SkillSpector v2.13.9\n", ""
             raise subprocess.TimeoutExpired(argv, timeout)
         self.assert_single(self.run_with(runner), "scanner.error")
+
+
+class PartialScanTest(ScannerTestCase):
+    """G4 task b: an incomplete scan still BLOCKs through scanner.error, and shows the scanner's issues capped at LOW."""
+
+    def partial_injection(self):
+        # The injection capture (5 HIGH issues) with its analysis marked incomplete.
+        report = copy.deepcopy(real_report("injection"))
+        report["analysis_completeness"].update(is_complete=False, status="partial")
+        return report
+
+    def test_real_partial_report_shows_capped_issues(self):
+        result = self.run_with(FakeScanner(real_report("binary-blob"), exit_code=1))
+        error, ae1, sc9 = result.findings
+        self.assertEqual((error.rule, error.severity, error.category), ("scanner.error", "CRITICAL", "scanner_error"))
+        self.assertEqual([(f.rule, f.severity, f.category, f.file, f.line, f.source) for f in (ae1, sc9)], [
+            ("skillspector.AE1", "LOW", "obfuscation", "SKILL.md", 8, "skillspector"),
+            ("skillspector.SC9", "LOW", "obfuscation", "data.bin", 1, "skillspector"),
+        ])
+        for finding in (ae1, sc9):
+            self.assertTrue(finding.message.startswith("partial scan, not counted, scanner severity HIGH: "), finding.message)
+        self.assertTrue(ae1.message.endswith("Referenced artifact was not completely inspected"))
+
+    def test_no_partial_finding_is_above_low(self):
+        report = self.partial_injection()
+        report["issues"][0]["severity"] = "CRITICAL"
+        report["issues"][1]["severity"] = "info"
+        result = self.run_with(FakeScanner(report, exit_code=1))
+        self.assertEqual(result.findings[0].rule, "scanner.error")
+        rest = result.findings[1:]
+        self.assertEqual([f.rule for f in rest], ["skillspector." + i["id"] for i in report["issues"]])
+        self.assertEqual({f.severity for f in rest}, {"LOW"})
+        self.assertIn("scanner severity CRITICAL: ", rest[0].message)
+        self.assertIn("scanner severity LOW: ", rest[1].message)
+
+    def test_partial_scan_always_blocks(self):
+        for label, report in {"real binary-blob": real_report("binary-blob"), "partial injection": self.partial_injection(),
+                              "real symlink-escape": real_report("symlink-escape")}.items():
+            with self.subTest(report=label):
+                findings = self.run_with(FakeScanner(report, exit_code=1)).findings
+                self.assertEqual([f.rule for f in findings].count("scanner.error"), 1)
+                self.assertEqual(evaluate(findings, default_policy()).verdict, "BLOCK")
+                # Without the error the capped issues alone never reach REVIEW: only scanner.error decides.
+                rest = [f for f in findings if f.rule != "scanner.error"]
+                self.assertEqual(evaluate(rest, default_policy()).verdict, "PASS")
+
+    def test_reason_list_is_bounded(self):
+        report = copy.deepcopy(real_report("binary-blob"))
+        report["analysis_completeness"]["ledger_exceptions"] = [{"path": "f0.bin", "reason_code": "opaque_content"}] + [
+            {"path": f"f{n}.bin", "reason_code": "opaque_content"} for n in range(50)
+        ] + [{"path": 7, "reason_code": None}, "junk"]
+        message = self.run_with(FakeScanner(report, exit_code=1)).findings[0].message
+        self.assertEqual(message, "unexpected skillspector report: analysis is not complete; partial: f0.bin: opaque_content, "
+                                  "f1.bin: opaque_content, f2.bin: opaque_content, f3.bin: opaque_content, "
+                                  "f4.bin: opaque_content, +45 more")
+
+    def test_long_reasons_keep_the_message_short(self):
+        # Review fix (Claude): paths and reason codes come from the scanned skill; the message stays <= 400 characters.
+        report = copy.deepcopy(real_report("binary-blob"))
+        report["analysis_completeness"]["ledger_exceptions"] = [
+            {"path": f"{n}" + "p" * 300, "reason_code": "c" * 300} for n in range(5)
+        ]
+        message = self.run_with(FakeScanner(report, exit_code=1)).findings[0].message
+        self.assertTrue(message.startswith("unexpected skillspector report: analysis is not complete; partial: 0ppp"))
+        self.assertLessEqual(len(message), 400)
+
+    def test_long_path_is_cut_so_later_reasons_stay_visible(self):
+        report = copy.deepcopy(real_report("binary-blob"))
+        report["analysis_completeness"]["ledger_exceptions"] = [
+            {"path": "a" * 300, "reason_code": "static_parse_limit"}, {"path": "b.md", "reason_code": "reference_missing"},
+        ]
+        message = self.run_with(FakeScanner(report, exit_code=1)).findings[0].message
+        self.assertIn("a" * 80 + ": static_parse_limit, b.md: reference_missing", message)
+        self.assertNotIn("a" * 81, message)
+
+    def test_missing_ledger_still_blocks(self):
+        for ledger in (None, "junk", [], [{}]):
+            with self.subTest(ledger=ledger):
+                report = copy.deepcopy(real_report("binary-blob"))
+                if ledger is None:
+                    report["analysis_completeness"].pop("ledger_exceptions")
+                else:
+                    report["analysis_completeness"]["ledger_exceptions"] = ledger
+                findings = self.run_with(FakeScanner(report, exit_code=1)).findings
+                self.assertEqual((findings[0].rule, findings[0].severity), ("scanner.error", "CRITICAL"))
+                self.assertIn("analysis is not complete", findings[0].message)
+                self.assertEqual(len(findings), 3)
 
 
 class PinTest(ScannerTestCase):

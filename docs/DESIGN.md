@@ -74,6 +74,10 @@ skilleto-guard/
 
 1. **Source policy.** Only GitHub sources. Always resolve to a full commit SHA; refuse an unresolved branch or tag.
 2. **Structure.** SKILL.md exists, frontmatter parses, `name` matches the folder. File count and size limits. No symlinks pointing outside the tree. No binaries, archives or minified blobs. List every file and every external URL (URL transparency).
+   The symlink check (`structure.symlink_escape`) and the tar `data` filter in `fetch_skill` are mandatory and are never made optional
+   or delegated to the scanner: SkillSpector v2.13.9 does not flag a symlink that escapes the skill folder. A skill whose SKILL.md does
+   not mention the link scans complete with no issues; `fixture-symlink-escape` was only partial because its SKILL.md names `notes.md`
+   (evidence: `tests/fixtures/skillspector-v2.13.9/fixture-symlink-escape.json`, G4 M12b in `reports/HANDOFF_G4.md`).
 3. **Own deterministic rules** (small, explicit, tested):
    - frontmatter `hooks:` field: a skill can register hooks that run code automatically. Always REVIEW with an explicit warning; BLOCK if the hook command fetches from the network.
    - `allowed-tools` that grants unrestricted Bash.

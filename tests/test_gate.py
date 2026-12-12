@@ -97,6 +97,18 @@ class CheckTest(GateTestCase):
                 result = check("owner/repo", fixture, self.runtime())
                 self.assertEqual(result.verdict.verdict, verdict, result.verdict.reasons)
 
+    def test_partial_scan_blocks_and_shows_capped_scanner_issues(self):
+        # G4 task b: the real binary-blob report on an otherwise clean skill. scanner.error decides; AE1/SC9 are shown at LOW.
+        self.publish("clean")
+        self.scanner.report = real_report("binary-blob")
+        self.scanner.exit_code = real_exit_code("binary-blob")
+        result = check("owner/repo", "clean", self.runtime())
+        self.assertEqual(result.verdict.verdict, "BLOCK")
+        self.assertEqual([r.split(":")[1].strip().split(" ")[0] for r in result.verdict.reasons], ["scanner.error"])
+        shown = [(f["rule"], f["severity"]) for f in result.to_dict()["findings"] if f["source"] == "skillspector"]
+        self.assertEqual(shown, [("scanner.error", "CRITICAL"), ("skillspector.AE1", "LOW"), ("skillspector.SC9", "LOW")])
+        self.assertEqual([f.rule for f in result.verdict.groups["obfuscation"]], ["skillspector.AE1", "skillspector.SC9"])
+
     def test_unpinned_scanner_blocks_before_scanning(self):
         self.publish("clean")
         rt = self.runtime()

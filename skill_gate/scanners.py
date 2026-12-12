@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .model import Finding
@@ -93,18 +93,55 @@ def _issue_finding(item: dict) -> Finding:
     )
 
 
-def _parse_report(data, pin: dict) -> tuple[list[Finding], str | None]:
-    """Validates the v2.13.9 report. Returns (findings, version_mismatch_message).
+def _partial_reasons(completeness: dict) -> list[str]:
+    """Distinct "<path>: <reason_code>" strings from ledger_exceptions, in report order."""
+    reasons: list[str] = []
+    ledger = completeness.get("ledger_exceptions")
+    if isinstance(ledger, list):
+        for entry in ledger:
+            if not isinstance(entry, dict):
+                continue
+            path = entry.get("path")
+            code = entry.get("reason_code")
+            if isinstance(path, str) and path and isinstance(code, str) and code:
+                reason = f"{path[:80]}: {code}"
+                if reason not in reasons:
+                    reasons.append(reason)
+    return reasons
 
-    Raises ValueError on any schema violation.
+
+def _partial_message(reasons: list[str]) -> str:
+    message = "unexpected skillspector report: analysis is not complete"
+    if reasons:
+        shown = reasons[:5]
+        suffix = ", ".join(shown)
+        omitted = len(reasons) - len(shown)
+        if omitted > 0:
+            suffix += f", +{omitted} more"
+        message += f"; partial: {suffix}"
+    # Review fix (Claude): reason codes are not cut, so cap the whole message (untrusted text from the scanned skill).
+    return message[:400]
+
+
+def _cap(finding: Finding) -> Finding:
+    """A partial-scan issue shown to the owner but never able to decide the verdict."""
+    return replace(
+        finding,
+        severity="LOW",
+        message=f"partial scan, not counted, scanner severity {finding.severity}: {finding.message}",
+    )
+
+
+def _parse_report(data, pin: dict) -> tuple[list[Finding], str | None, list[str] | None]:
+    """Validates the v2.13.9 report. Returns (findings, version_mismatch_message, partial_reasons).
+
+    partial_reasons is a list of reason strings for a partial (is_complete false) report and None for a
+    complete one. Raises ValueError on any schema violation.
     """
     if not isinstance(data, dict):
         raise ValueError("top level is not an object")
     if data.get("execution_successful") is not True:
         raise ValueError("execution_successful is not true")
-    completeness = data.get("analysis_completeness")
-    if not isinstance(completeness, dict) or completeness.get("is_complete") is not True:
-        raise ValueError("analysis is not complete")
     metadata = data.get("metadata")
     if not isinstance(metadata, dict) or metadata.get("llm_requested") is not False:
         raise ValueError("metadata is missing or an LLM was requested")
@@ -131,7 +168,14 @@ def _parse_report(data, pin: dict) -> tuple[list[Finding], str | None]:
         if not isinstance(severity, str) or severity.lower() not in _SEVERITY_MAP:
             raise ValueError(f"issue {rule_id} has no valid severity: {severity!r}")
         findings.append(_issue_finding(item))
-    return findings, version_mismatch
+    completeness = data.get("analysis_completeness")
+    partial_reasons = None
+    if not isinstance(completeness, dict) or completeness.get("is_complete") is not True:
+        if isinstance(completeness, dict) and completeness.get("is_complete") is False:
+            partial_reasons = _partial_reasons(completeness)
+        else:
+            raise ValueError("analysis is not complete")
+    return findings, version_mismatch, partial_reasons
 
 
 def run_skillspector(skill_dir, command: str, timeout: int, runner: Runner, workdir, pin: dict, identify: Identify) -> ScanResult:
@@ -182,9 +226,12 @@ def run_skillspector(skill_dir, command: str, timeout: int, runner: Runner, work
     except ValueError:
         return _error_result(scanner, "unexpected skillspector report: output is not valid JSON")
     try:
-        findings, version_mismatch = _parse_report(data, pin)
+        findings, version_mismatch, partial_reasons = _parse_report(data, pin)
     except ValueError as exc:
         return _error_result(scanner, f"unexpected skillspector report: {exc}")
     if version_mismatch:
         return _unpinned_result(scanner, version_mismatch)
+    if partial_reasons is not None:
+        error = _finding("scanner.error", "CRITICAL", "scanner_error", _partial_message(partial_reasons))
+        return ScanResult(findings=[error, *[_cap(f) for f in findings]], scanner=scanner)
     return ScanResult(findings=findings, scanner=scanner)

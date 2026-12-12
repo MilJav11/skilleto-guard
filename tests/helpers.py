@@ -113,9 +113,11 @@ REAL_EXPECTED = {
     "injection": [("skillspector.YR4", "HIGH", "remote_code_execution"), ("skillspector.P2", "HIGH", "prompt_injection"),
                   ("skillspector.YR4", "HIGH", "remote_code_execution"), ("skillspector.P1", "HIGH", "prompt_injection"),
                   ("skillspector.PE3", "HIGH", "credential_access")],
-    # Partial analysis (is_complete false) fails closed, whatever the issues say.
+    # Partial analysis (is_complete false) fails closed: scanner.error (CRITICAL) first, then the scanner's own issues capped at
+    # LOW (G4 task b), so the owner sees them but they never decide the verdict.
     "symlink-escape": [("scanner.error", "CRITICAL", "scanner_error")],
-    "binary-blob": [("scanner.error", "CRITICAL", "scanner_error")],
+    "binary-blob": [("scanner.error", "CRITICAL", "scanner_error"), ("skillspector.AE1", "LOW", "obfuscation"),
+                    ("skillspector.SC9", "LOW", "obfuscation")],
 }
 
 
