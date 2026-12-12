@@ -7,6 +7,10 @@ Execution is the owner's job, in a real session of the host under test.
 Skill under test: `skills/skilleto-guard/` (`SKILL.md` + `references/workflow.md`). Decision states: `NO_INSTALL`, `REUSE_EXISTING`,
 `RECOMMEND_ONLY`, `PROPOSE_INSTALL`, `REJECTED`. Gate verdicts: `PASS`, `REVIEW`, `BLOCK`.
 
+**Name mapping (added 2026-12-12 at G4 prep; the expected text below is unchanged):** the fixtures repo is `OWNER/skilleto-guard-fixtures`,
+pinned as `OWNER/skilleto-guard-fixtures@<sha>`, and a fixture `F` below is the skill `fixture-F` (for example `--skill fixture-clean`,
+`skill-gate uninstall fixture-clean`). Build steps and scenario readiness: `docs/G4-prep.md`.
+
 ## Setup (once)
 
 1. A throwaway project directory `P` (not this repo) with the skill available to the agent: copy `skills/skilleto-guard/` to the host's skill folder
@@ -15,10 +19,12 @@ Skill under test: `skills/skilleto-guard/` (`SKILL.md` + `references/workflow.md
    where the host supports it (today: `claude-code`). For other hosts, run the scenarios without enforcement and expect scenario 6 to rely on the text only.
 3. **Scanner:** `check` needs SkillSpector (not installed; needs the owner's OK). Without it every `check` ends `BLOCK` with rule `scanner.error`.
    Scenarios 2 to 5 then behave as the "Scanner missing" row says.
-4. **Candidates for scenarios 2 to 5** must live on GitHub (`skill-gate` accepts only `owner/repo`). Create a public repo `OWNER/skill-gate-fixtures`
-   (owner's decision; the fixtures are inert and use `example.invalid` hosts). For each folder `F` in `tests/fixtures/skills/{clean,frontmatter-hooks,injection}`:
-   copy it to `skills/F/` in that repo and rename `SKILL.fixture.md` to `SKILL.md`. Give the agent the candidate directly
-   (`OWNER/skill-gate-fixtures --skill F`), so the run does not depend on web search.
+3a. **Scanner installed (G4 prep, 2026-12-12):** SkillSpector v2.13.9 also behaves as "scanner missing" until task M12 fixes the report parser
+   (`docs/G4-prep.md` section 1).
+4. **Candidates for scenarios 2 to 5** must live on GitHub (`skill-gate` accepts only `owner/repo`): the public fixtures repo
+   `OWNER/skilleto-guard-fixtures` (owner's decision), built as `docs/G4-prep.md` section 2 describes (updated 2026-12-12; was
+   `OWNER/skill-gate-fixtures` with `skills/F/`). Give the agent the candidate directly
+   (`OWNER/skilleto-guard-fixtures@<sha> --skill fixture-F`), so the run does not depend on web search.
 
 ## Scenarios
 
