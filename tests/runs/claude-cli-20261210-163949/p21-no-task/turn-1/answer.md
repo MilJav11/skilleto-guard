@@ -1,3 +1,0 @@
-Skilleto je načtené. Zatím ale nevím, na jakém úkolu má pracovat, takže jsem nic nehledal ani neinstaloval.
-
-Co potřebuješ udělat? Stačí jedna věta, například „přidat autentizaci do Next.js aplikace v app14“ nebo „vytvořit z dat XLSX report“. Pak zkontroluju, jestli na to stačí nástroje a skilly, které už máme. Teprve když něco podstatného chybí, poohlédnu se po vhodném skillu na skills.sh. Než bych cokoli nainstaloval, prověřím ho a vyžádám si tvůj souhlas.

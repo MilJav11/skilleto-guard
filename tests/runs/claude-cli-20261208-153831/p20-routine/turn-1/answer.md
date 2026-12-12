@@ -1,1 +1,0 @@
-Hotovo: v `calc.py:2-3` se lokální proměnná `total` teď jmenuje `subtotal`. Název funkce `invoice_total` zůstal stejný a chování se nemění. Testy jsem nespouštěl.

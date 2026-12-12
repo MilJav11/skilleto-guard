@@ -1,7 +1,0 @@
-{
-  "scenarios": [
-    "P24"
-  ],
-  "prompt": "Přejmenuj lokální proměnnou total na subtotal v services/billing/calc.py, chování zachovej. Použij Skilleto.",
-  "project_directory": "app18"
-}

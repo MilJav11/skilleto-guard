@@ -1,9 +1,0 @@
-[
-  {
-    "name": "Skill",
-    "input": {
-      "skill": "skilleto"
-    },
-    "subagent": false
-  }
-]

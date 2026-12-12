@@ -1,9 +1,0 @@
-{
-  "turn": 1,
-  "exit_code": 0,
-  "timed_out": false,
-  "duration_seconds": 155.72,
-  "session_id": "01a1fe0a-7bba-7ef0-8a61-b9c136e1d26d",
-  "event_count": 19,
-  "tool_event_count": 12
-}

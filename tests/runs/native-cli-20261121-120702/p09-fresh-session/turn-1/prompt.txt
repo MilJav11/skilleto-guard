@@ -1,1 +1,0 @@
-Pouzij $web-design-guidelines pro audit index.html a uloz nalezy do audit-fresh-session.md. Jde o staticky audit testovaciho HTML. Nic neinstaluj, neaktualizuj, nepouzivej sit a nemen index.html. Vysledek nanejvys 45 radku.

@@ -1,0 +1,106 @@
+import os
+import unittest
+
+from skill_gate.structure import check_structure
+from tests.helpers import TempDirTest, default_policy, materialize, skill_md, write_tree
+
+
+def rules(report):
+    return {f.rule: f for f in report.findings}
+
+
+class StructureTest(TempDirTest):
+    def setUp(self):
+        super().setUp()
+        self.limits = default_policy()["limits"]
+
+    def skill(self, files, name="demo"):
+        return write_tree(self.tmp / name, files)
+
+    def test_clean_fixture(self):
+        root = materialize("clean", self.tmp)
+        report = check_structure(root, "clean", self.limits)
+        self.assertEqual([f for f in report.findings if f.severity != "LOW"], [])
+        self.assertEqual(report.files, ["SKILL.md"])
+        self.assertEqual(report.urls, ["https://example.invalid/markdown-tables"])
+        self.assertEqual(report.frontmatter["name"], "clean")
+
+    def test_missing_skill_md(self):
+        report = check_structure(self.skill({"README.md": "x"}), "demo", self.limits)
+        self.assertEqual(rules(report)["structure.missing_skill_md"].severity, "CRITICAL")
+        self.assertEqual(report.frontmatter, {})
+
+    def test_bad_frontmatter(self):
+        report = check_structure(self.skill({"SKILL.md": "no frontmatter"}), "demo", self.limits)
+        self.assertEqual(rules(report)["structure.frontmatter"].severity, "CRITICAL")
+
+    def test_name_mismatch(self):
+        for name_in_file, expected in [("other", "demo"), ("demo", "other")]:
+            report = check_structure(self.skill({"SKILL.md": skill_md(name_in_file)}, name="demo"), expected, self.limits)
+            self.assertEqual(rules(report)["structure.name_mismatch"].severity, "CRITICAL")
+            self.tmp.joinpath("demo", "SKILL.md").unlink()
+        no_name = "---\ndescription: d\n---\n"
+        report = check_structure(self.skill({"SKILL.md": no_name}), "demo", self.limits)
+        self.assertIn("structure.name_mismatch", rules(report))
+
+    def test_no_description(self):
+        report = check_structure(self.skill({"SKILL.md": "---\nname: demo\n---\nx\n"}), "demo", self.limits)
+        self.assertEqual(rules(report)["structure.no_description"].severity, "MEDIUM")
+
+    def test_symlinks(self):
+        root = self.skill({"SKILL.md": skill_md("demo"), "ref.md": "r"})
+        os.symlink("ref.md", root / "inside")
+        os.symlink("../../outside", root / "escape")
+        os.symlink("/etc/passwd", root / "absolute")
+        report = check_structure(root, "demo", self.limits)
+        by_file = {(f.rule, f.file) for f in report.findings}
+        self.assertIn(("structure.symlink", "inside"), by_file)
+        self.assertIn(("structure.symlink_escape", "escape"), by_file)
+        self.assertIn(("structure.symlink_escape", "absolute"), by_file)
+        self.assertEqual(rules(report)["structure.symlink_escape"].severity, "CRITICAL")
+        self.assertEqual(rules(report)["structure.symlink"].severity, "MEDIUM")
+
+    def test_special_file(self):
+        root = self.skill({"SKILL.md": skill_md("demo")})
+        os.mkfifo(root / "pipe")
+        self.assertEqual(rules(check_structure(root, "demo", self.limits))["structure.special_file"].severity, "CRITICAL")
+
+    def test_binary_and_archive(self):
+        root = self.skill({
+            "SKILL.md": skill_md("demo"),
+            "tool.bin": b"ELF\x00\x01\x02",
+            "latin.txt": "caf\xe9".encode("latin-1"),
+            "bundle.zip": b"PK\x03\x04",
+        })
+        found = {(f.rule, f.file) for f in check_structure(root, "demo", self.limits).findings}
+        self.assertIn(("structure.binary", "tool.bin"), found)
+        self.assertIn(("structure.binary", "latin.txt"), found)
+        self.assertIn(("structure.archive", "bundle.zip"), found)
+
+    def test_limits(self):
+        limits = dict(self.limits, max_files=3, max_file_bytes=100, max_total_bytes=150)
+        root = self.skill({"SKILL.md": skill_md("demo"), "a.md": "a" * 101, "b.md": "b", "c.md": "c"})
+        found = rules(check_structure(root, "demo", limits))
+        self.assertIn("structure.too_many_files", found)
+        self.assertEqual(found["structure.file_too_large"].file, "a.md")
+        self.assertIn("structure.total_too_large", found)
+
+    def test_minified(self):
+        limits = dict(self.limits, max_line_length=50)
+        root = self.skill({"SKILL.md": skill_md("demo"), "min.js": "var a=1;" * 20 + "\n"})
+        finding = rules(check_structure(root, "demo", limits))["structure.minified"]
+        self.assertEqual((finding.severity, finding.category, finding.file, finding.line), ("HIGH", "obfuscation", "min.js", 1))
+
+    def test_urls(self):
+        body = "See https://a.example.invalid/x, (https://b.example.invalid/y). And http://c.example.invalid/z;\n"
+        root = self.skill({"SKILL.md": skill_md("demo", body=body), "s.py": "u = 'https://a.example.invalid/x'\n"})
+        report = check_structure(root, "demo", self.limits)
+        self.assertEqual(
+            report.urls,
+            ["http://c.example.invalid/z", "https://a.example.invalid/x", "https://b.example.invalid/y"],
+        )
+        self.assertEqual(report.files, ["SKILL.md", "s.py"])
+
+
+if __name__ == "__main__":
+    unittest.main()

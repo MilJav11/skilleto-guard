@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "block": {
+    "severities": ["CRITICAL"],
+    "high_in_categories": [
+      "exfiltration",
+      "credential_access",
+      "remote_code_execution",
+      "obfuscation",
+      "prompt_injection"
+    ],
+    "categories": ["scanner_error", "source"]
+  },
+  "review": {
+    "min_severity": "MEDIUM",
+    "categories": ["hooks"]
+  },
+  "limits": {
+    "max_files": 200,
+    "max_file_bytes": 524288,
+    "max_total_bytes": 5242880,
+    "max_line_length": 5000,
+    "max_download_bytes": 52428800
+  },
+  "scanners": {
+    "skillspector": {
+      "required": true,
+      "command": "skillspector",
+      "timeout_seconds": 300
+    }
+  },
+  "disabled_rules": []
+}

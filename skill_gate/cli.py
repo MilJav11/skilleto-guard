@@ -1,0 +1,205 @@
+"""Command line interface of skill-gate (M8).
+
+JSON goes to stdout, a short human summary to stderr. Exit codes:
+check 0/10/20 (PASS/REVIEW/BLOCK), install 0/20/30, uninstall and list 0/30,
+audit 0/1/30, usage errors 2 (argparse SystemExit is not caught).
+"""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import os
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+from . import realio
+from .gate import InstallRefused, Runtime
+from .gate import audit as gate_audit
+from .gate import check as gate_check
+from .gate import install as gate_install
+from .gate import list_installed, uninstall as gate_uninstall
+from .model import GateError
+from .policy import load_policy
+from .state import Paths
+
+POLICY_FILE = Path(__file__).resolve().parent.parent / "policy" / "default.json"
+
+_EXIT_BY_VERDICT = {"PASS": 0, "REVIEW": 10, "BLOCK": 20}
+
+
+def _safe(value) -> str:
+    """Review fix (Claude): finding messages quote untrusted skill content; strip control
+    characters (ANSI escapes, carriage returns) so a skill cannot rewrite the owner's terminal."""
+    return "".join(ch if ch.isprintable() else "?" for ch in str(value))
+
+
+class _SafeStream:
+    """Every line of the human summary passes through _safe (newlines kept), so no print can bypass it."""
+
+    def __init__(self, stream):
+        self._stream = stream
+
+    def write(self, text: str) -> int:
+        return self._stream.write("\n".join(_safe(part) for part in str(text).split("\n")))
+
+    def flush(self) -> None:
+        self._stream.flush()
+
+
+def default_runtime() -> Runtime:
+    return Runtime(
+        paths=Paths.from_env(os.environ),
+        policy=load_policy(POLICY_FILE),
+        ls_remote=realio.ls_remote,
+        download=realio.download,
+        scanner_runner=realio.scanner_runner,
+        now=lambda: datetime.now(timezone.utc),
+        user=getpass.getuser(),
+    )
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="skill-gate",
+                                     description="Deterministic gate for installing agent skills.")
+    sub = parser.add_subparsers(dest="command", required=True, metavar="command")
+
+    p = sub.add_parser("check", help="check a skill source without installing it")
+    p.add_argument("source")
+    p.add_argument("--skill", required=True)
+
+    p = sub.add_parser("install", help="install a checked skill into a skill folder")
+    p.add_argument("source")
+    p.add_argument("--skill", required=True)
+    p.add_argument("--scope", required=True, choices=("project", "user"))
+    p.add_argument("--token", required=True)
+    p.add_argument("--accept-review", action="store_true")
+    p.add_argument("--project", default=".")
+
+    p = sub.add_parser("uninstall", help="remove an installed skill using the lock")
+    p.add_argument("name")
+    p.add_argument("--scope", required=True, choices=("project", "user"))
+    p.add_argument("--project", default=".")
+
+    p = sub.add_parser("list", help="list installed skills from the lock")
+    p.add_argument("--scope", default="all", choices=("project", "user", "all"))
+    p.add_argument("--project", default=".")
+
+    p = sub.add_parser("audit", help="compare skill folders against the lock")
+    p.add_argument("--scope", default="all", choices=("project", "user", "all"))
+    p.add_argument("--project", default=".")
+    p.add_argument("--quiet", action="store_true")
+
+    p = sub.add_parser("try", help="try a skill in a throwaway project (not available before G4)")
+    p.add_argument("source")
+    p.add_argument("--skill", required=True)
+
+    sub.add_parser("radar", help="skill radar digest (not available before G4)")
+
+    return parser
+
+
+def _emit(obj: dict, stdout) -> None:
+    json.dump(obj, stdout, indent=2, sort_keys=True)
+    stdout.write("\n")
+
+
+def _scopes(scope: str) -> list[str]:
+    return ["project", "user"] if scope == "all" else [scope]
+
+
+def _cmd_check(args, rt, stdout, stderr) -> int:
+    result = gate_check(args.source, args.skill, rt)
+    _emit(result.to_dict(), stdout)
+    verdict = result.verdict.verdict
+    print(f"verdict: {verdict}", file=stderr)
+    print(f"source: {result.source}@{result.sha}", file=stderr)
+    print(f"skill: {result.skill_path}", file=stderr)
+    print(f"token: {result.token}", file=stderr)
+    for category, findings in list(result.verdict.groups.items())[:3]:
+        top = findings[0]
+        print(_safe(f"{category}: {top.rule} ({top.severity}) {top.message}"), file=stderr)
+    if verdict == "BLOCK":
+        print("installation is refused: BLOCK", file=stderr)
+    else:
+        hint = f"skill-gate install {args.source} --skill {args.skill} --scope project --token {result.token}"
+        if verdict == "REVIEW":
+            hint += " --accept-review"
+        print(hint, file=stderr)
+    return _EXIT_BY_VERDICT[verdict]
+
+
+def _cmd_install(args, rt, stdout, stderr) -> int:
+    entry = gate_install(args.source, args.skill, args.scope, args.token, rt, args.project,
+                         accept_review=args.accept_review)
+    _emit(entry, stdout)
+    print(f"installed {entry['name']} ({entry['verdict']}) into {entry['path']}", file=stderr)
+    return 0
+
+
+def _cmd_uninstall(args, rt, stdout, stderr) -> int:
+    result = gate_uninstall(args.name, args.scope, rt, args.project)
+    _emit(result, stdout)
+    print(f"uninstalled {result['name']} from {result['scope']} scope", file=stderr)
+    return 0
+
+
+def _cmd_list(args, rt, stdout, stderr) -> int:
+    skills = []
+    for scope in _scopes(args.scope):
+        skills.extend(list_installed(scope, rt, args.project))
+    _emit({"skills": skills}, stdout)
+    print(f"{len(skills)} installed skill(s)", file=stderr)
+    return 0
+
+
+def _cmd_audit(args, rt, stdout, stderr) -> int:
+    problems = gate_audit(_scopes(args.scope), rt, args.project)
+    if problems:
+        _emit({"problems": problems}, stdout)
+        for problem in problems:
+            print(_safe(f"skill-gate audit: {problem['kind']} {problem['scope']} {problem['name']} {problem['path']}"),
+                  file=stderr)
+        return 1
+    if not args.quiet:
+        _emit({"problems": []}, stdout)
+        print("no problems", file=stderr)
+    return 0
+
+
+_COMMANDS = {
+    "check": _cmd_check,
+    "install": _cmd_install,
+    "uninstall": _cmd_uninstall,
+    "list": _cmd_list,
+    "audit": _cmd_audit,
+}
+
+
+def main(argv=None, runtime_factory=None, stdout=None, stderr=None) -> int:
+    if argv is None:
+        argv = sys.argv[1:]
+    if stdout is None:
+        stdout = sys.stdout
+    if stderr is None:
+        stderr = sys.stderr
+    stderr = _SafeStream(stderr)
+
+    args = _build_parser().parse_args(argv)
+
+    if args.command in ("try", "radar"):
+        print(f"skill-gate: {args.command} is not available before G4", file=stderr)
+        return 30
+
+    factory = runtime_factory or default_runtime
+    try:
+        rt = factory()
+        return _COMMANDS[args.command](args, rt, stdout, stderr)
+    except InstallRefused as error:
+        print(_safe(f"skill-gate: {error}"), file=stderr)
+        return 20
+    except GateError as error:
+        print(_safe(f"skill-gate: {error}"), file=stderr)
+        return 30
