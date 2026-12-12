@@ -25,7 +25,8 @@ FLOOR_BLOCK_HIGH_CATEGORIES = frozenset({"exfiltration", "credential_access", "r
 MAX_REVIEW_THRESHOLD = "MEDIUM"
 LIMIT_KEYS = ("max_files", "max_file_bytes", "max_total_bytes", "max_line_length", "max_download_bytes")
 
-_TOP_KEYS = {"version", "block", "review", "limits", "scanners", "disabled_rules"}
+_TOP_KEYS = {"version", "block", "review", "limits", "scanners", "disabled_rules", "audit"}
+MAX_HOST_MANAGED = 20
 _BLOCK_KEYS = {"severities", "high_in_categories", "categories"}
 _REVIEW_KEYS = {"min_severity", "categories"}
 _SCANNER_KEYS = {"required", "command", "timeout_seconds"}
@@ -121,6 +122,16 @@ def validate_policy(data: object) -> dict:
     not_switchable = sorted(r for r in disabled if not r.startswith("rule."))
     if not_switchable:
         _fail(f"only rule.* findings can be disabled, not {not_switchable}")
+
+    # audit.host_managed: user-scope skill folders the host app manages ("~/.claude/skills/synced"). audit lists them as
+    # information instead of problems; it never checks or trusts them. Exact home-relative paths only, no patterns.
+    host = _exact_keys(top["audit"], {"host_managed"}, "audit")["host_managed"]
+    if not isinstance(host, list) or len(host) > MAX_HOST_MANAGED:
+        _fail(f"audit.host_managed must be a list of at most {MAX_HOST_MANAGED} paths")
+    for entry in host:
+        parts = entry[2:].split("/") if isinstance(entry, str) and entry.startswith("~/") else []
+        if not parts or any(part in ("", ".", "..") or any(c in part for c in "*?[]\\\0") for part in parts):
+            _fail(f"audit.host_managed entries must be exact paths like '~/.claude/skills/synced', not {entry!r}")
     return top
 
 

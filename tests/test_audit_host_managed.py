@@ -8,7 +8,7 @@ from skill_gate.gate import audit, audit_report
 from tests.helpers import default_policy, write_tree
 from tests.test_gate import GateTestCase
 
-NAMES = [".trash", "synced"]
+NAMES = ["~/.claude/skills/.trash", "~/.claude/skills/synced"]
 
 
 class AuditReportTest(GateTestCase):
@@ -66,7 +66,9 @@ class AuditReportTest(GateTestCase):
 
     def test_empty_list_or_missing_policy_key_exempts_nothing(self):
         self.host_dirs()
-        for rt in (self.runtime_with(names=[]), self.runtime()):
+        no_key = self.runtime()
+        no_key.policy.pop("audit")
+        for rt in (self.runtime_with(names=[]), no_key):
             with self.subTest(policy=rt.policy.get("audit")):
                 report = audit_report(["user"], rt, self.project)
                 self.assertEqual(sorted(p["name"] for p in report["problems"]), [".trash", "synced"])
@@ -83,6 +85,20 @@ class AuditReportTest(GateTestCase):
                 report = audit_report(["user"], rt, self.project)
                 self.assertEqual(report["host_managed"], [])
                 self.assertEqual(sorted(p["name"] for p in report["problems"]), [".trash", "synced"])
+
+    def test_same_name_under_another_user_root_stays_a_problem(self):
+        # Paths, not names: ~/.agents/skills/synced is not the host's folder.
+        write_tree(self.paths.home / ".agents" / "skills", {"synced/a/SKILL.md": "x", ".trash/b/SKILL.md": "x"})
+        report = audit_report(["user"], self.runtime_with(), self.project)
+        self.assertEqual(sorted((p["kind"], p["name"]) for p in report["problems"]), [("untracked", ".trash"), ("untracked", "synced")])
+        self.assertEqual(report["host_managed"], [])
+
+    def test_a_listed_path_that_is_not_a_direct_child_exempts_nothing(self):
+        root = self.paths.home / ".claude" / "skills"
+        write_tree(root, {"synced/a/SKILL.md": "x"})
+        report = audit_report(["user"], self.runtime_with(["~/.claude/skills/synced/a", "~/.claude"]), self.project)
+        self.assertEqual([p["name"] for p in report["problems"]], ["synced"])
+        self.assertEqual(report["host_managed"], [])
 
     def test_runtime_without_policy_attribute(self):
         class Bare:

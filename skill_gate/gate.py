@@ -269,10 +269,10 @@ def list_installed(scope: str, rt: Runtime, project) -> list[dict]:
 
 def audit_report(scopes, rt: Runtime, project) -> dict:
     project_path = Path(project).resolve()
-    # Review fix (Claude): a malformed policy section must not crash audit; it just exempts nothing.
+    # G3b (Claude): exact home-relative paths from the policy; a missing or malformed section exempts nothing.
     section = (getattr(rt, "policy", None) or {}).get("audit")
-    names = section.get("host_managed") if isinstance(section, dict) else None
-    names = names if isinstance(names, list) else []
+    entries = section.get("host_managed") if isinstance(section, dict) else None
+    host_paths = {rt.paths.home / e[2:] for e in entries if isinstance(e, str) and e.startswith("~/")} if isinstance(entries, list) else set()
     problems: list[dict] = []
     host_managed: list[dict] = []
     for scope in scopes:
@@ -282,7 +282,7 @@ def audit_report(scopes, rt: Runtime, project) -> dict:
             if not root.is_dir():
                 continue
             for child in sorted(root.iterdir()):
-                if scope == "user" and not child.is_symlink() and child.is_dir() and child.name in names:
+                if scope == "user" and child in host_paths and not child.is_symlink() and child.is_dir():
                     try:
                         entries = len(list(child.iterdir()))
                     except OSError:

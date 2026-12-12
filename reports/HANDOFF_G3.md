@@ -48,3 +48,18 @@ Branch `agent/20261212-093927`, base `dc352b0` (G2b). **Not committed** (waiting
   Recommended default: remove it in G5 together with the README, not now.
 - `install.sh` installs the runtime only, not the skill. Getting `skilleto-guard` into a project is by hand today; once the repo is public it
   can go through `skill-gate install` itself (nice dogfooding test for G5).
+
+## G3b: host-managed audit, Part B (Claude, Opus 5.5)
+
+- Written by Claude under the security-critical exception (DESIGN section 8), on the owner's instruction ("you implement it yourself"):
+  `policy.py` (`audit.host_managed` validation, about 10 lines), `policy/default.json` (`~/.claude/skills/.trash`, `~/.claude/skills/synced`),
+  `claude_hook.py` (`session_start` takes the report dict, host-managed block to the owner only, fail-safe policy load in `_default_audit`),
+  and 4 changed lines in `gate.py` (Mistral's Part A): exact paths instead of names, as the owner wrote them; with names `~/.agents/skills/synced`
+  would have been exempt too.
+- Fail safe: the hook reads only the runtime's own policy file. Missing, unreadable, invalid JSON or invalid schema: nothing is exempt, the folders
+  are reported as `untracked`, the owner gets one line "the policy could not be loaded", exit 0.
+- Tests: `tests/pending/` moved into the suite as `tests/test_host_managed_hook_policy.py` (17 tests), `tests/test_audit_host_managed.py` updated to
+  paths (+2 tests: same name under `~/.agents/skills`, a listed path that is not a direct child). 13 of 13 mutations caught (user scope, symlink,
+  name matching, max entries, `.`/`..`, glob/backslash/NUL, `~/` prefix, try/except removed, fallback exempting the defaults, missing error note,
+  host-managed leaking to Claude, unsanitized block, policy path taken from the project); a no-op control mutation was not caught, as expected.
+- Policy floor note: an owner can add more `~/...` paths (max 20). They are still shown every session, never silently ignored, and only user scope.

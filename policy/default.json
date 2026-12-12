@@ -29,5 +29,8 @@
       "timeout_seconds": 300
     }
   },
-  "disabled_rules": []
+  "disabled_rules": [],
+  "audit": {
+    "host_managed": ["~/.claude/skills/.trash", "~/.claude/skills/synced"]
+  }
 }
