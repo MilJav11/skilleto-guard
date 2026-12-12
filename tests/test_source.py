@@ -142,6 +142,132 @@ class FetchTest(TempDirTest):
         with self.assertRaises(UnsafeArchiveError):
             self.fetch(repo_tarball({"skills/foo": many}))
 
+    def test_member_caps(self):
+        from skill_gate import source
+        self.assertEqual((source._MAX_MEMBERS, source._MAX_ARCHIVE_MEMBERS), (2000, 50000))
+
+    def test_members_outside_the_skill_folder_do_not_count(self):
+        # G4d R2 (caveman: 2245 members in the whole repo): only the selected skill folder counts against 2000.
+        data = repo_tarball({"skills/foo": self.skill}, extra={f"other/f{i}.md": "x" for i in range(2100)})
+        path, dest = self.fetch(data)
+        self.assertEqual(path, "skills/foo")
+        self.assertTrue((dest / "SKILL.md").is_file())
+
+    def test_whole_archive_cap_is_a_source_error_not_a_verdict(self):
+        from unittest import mock
+        from skill_gate import source
+        data = repo_tarball({"skills/foo": self.skill}, extra={f"other/f{i}.md": "x" for i in range(40)})
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+            total = len(tar.getmembers())
+        with mock.patch.object(source, "_MAX_ARCHIVE_MEMBERS", 30):
+            with self.assertRaises(SourceError) as caught:
+                self.fetch(data)
+        self.assertNotIsInstance(caught.exception, UnsafeArchiveError)
+        self.assertEqual(str(caught.exception), f"repository archive has {total} entries, more than skill-gate reads (30); "
+                                                 "pick a smaller source")
+        self.assertFalse((self.tmp / "q" / "foo").exists())
+        with mock.patch.object(source, "_MAX_ARCHIVE_MEMBERS", total):
+            self.assertEqual(self.fetch(data)[0], "skills/foo")
+
+    def test_skill_folder_cap_counts_only_the_selected_folder(self):
+        from unittest import mock
+        from skill_gate import source
+        many = write_tree(self.tmp / "many" / "foo", {"SKILL.md": skill_md("foo"), **{f"f{i}.md": "x" for i in range(20)}})
+        data = repo_tarball({"skills/foo": many}, extra={f"other/f{i}.md": "x" for i in range(100)})
+        with mock.patch.object(source, "_MAX_MEMBERS", 20):
+            with self.assertRaises(UnsafeArchiveError) as caught:
+                self.fetch(data)
+        self.assertEqual(str(caught.exception), "skill folder has 21 entries (> 20)")
+        with mock.patch.object(source, "_MAX_MEMBERS", 21):
+            self.assertEqual(self.fetch(data, dest=self.tmp / "q2" / "foo")[0], "skills/foo")
+
+
+class RepoPathTest(TempDirTest):
+    """G4d R2: `--path <repo-relative folder>` picks exactly one skill folder (caveman: skills/caveman and
+    plugins/caveman/skills/caveman)."""
+
+    def setUp(self):
+        super().setUp()
+        self.src = parse_source("owner/repo")
+        self.a = write_tree(self.tmp / "a" / "foo", {"SKILL.md": skill_md("foo", "first copy")})
+        self.b = write_tree(self.tmp / "b" / "foo", {"SKILL.md": skill_md("foo", "second copy"), "extra.md": "b"})
+        self.data = repo_tarball({"skills/foo": self.a, "plugins/foo/skills/foo": self.b})
+        self.calls = []
+
+    def fetch(self, path, data=None, name="foo", dest=None):
+        def download(url, max_bytes):
+            self.calls.append(url)
+            return self.data if data is None else data
+        dest = dest or self.tmp / "q" / name
+        return fetch_skill(self.src, SHA, name, dest, download, 50_000_000, path=path), dest
+
+    def test_path_selects_exactly_that_folder(self):
+        for path, files, text in (("plugins/foo/skills/foo", ["SKILL.md", "extra.md"], "second copy"),
+                                  ("skills/foo", ["SKILL.md"], "first copy")):
+            with self.subTest(path=path):
+                got, dest = self.fetch(path, dest=self.tmp / "q" / path.replace("/", "_"))
+                self.assertEqual(got, path)
+                self.assertEqual(sorted(p.name for p in dest.iterdir()), files)
+                self.assertIn(text, (dest / "SKILL.md").read_text())
+
+    def test_without_path_several_matches_list_the_candidates(self):
+        with self.assertRaises(SourceError) as caught:
+            self.fetch(None)
+        self.assertEqual(str(caught.exception), "ambiguous skill in archive: 2 folders named 'foo': "
+                                                 "plugins/foo/skills/foo, skills/foo; pick one with --path <folder>")
+
+    def test_candidate_list_is_bounded(self):
+        skills = {f"group{n:02d}/foo": self.a for n in range(12)}
+        with self.assertRaises(SourceError) as caught:
+            self.fetch(None, data=repo_tarball(skills))
+        message = str(caught.exception)
+        self.assertTrue(message.startswith("ambiguous skill in archive: 12 folders named 'foo': group00/foo, group01/foo, "), message)
+        self.assertIn("group09/foo, +2 more; pick one with --path <folder>", message)
+        self.assertNotIn("group10/foo", message)
+
+    def test_without_path_a_single_match_still_works(self):
+        got, _ = self.fetch(None, data=repo_tarball({"skills/foo": self.a}))
+        self.assertEqual(got, "skills/foo")
+
+    def test_path_with_no_skill_there_is_not_found(self):
+        for path in ("other/foo", "skills/x/foo", "foo"):
+            with self.subTest(path=path):
+                with self.assertRaises(SourceError) as caught:
+                    self.fetch(path)
+                self.assertEqual(str(caught.exception), f"skill not found in archive: no {path}/SKILL.md")
+
+    def test_invalid_paths_are_refused_before_download(self):
+        for path in ("", "/skills/foo", "skills/../foo", "../foo", "./foo", "skills/./foo", "skills//foo", "skills/foo/",
+                     "skills/bar", "skills/foo/SKILL.md", "skills\\foo", "sk ills/foo", "skills/fo\no", "x" * 300 + "/foo",
+                     "skills/Foo", 7, ["skills", "foo"]):
+            with self.subTest(path=path):
+                with self.assertRaises(SourceError) as caught:
+                    self.fetch(path)
+                self.assertTrue(str(caught.exception).startswith("invalid --path"), str(caught.exception))
+        self.assertEqual(self.calls, [])
+        self.assertFalse((self.tmp / "q").exists())
+
+    def test_repeated_member_at_the_path_is_ambiguous(self):
+        # A tar can hold the same member name twice (the later one wins on extraction); never pick one silently.
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+            for text in (skill_md("foo", "first"), skill_md("foo", "second")):
+                data = text.encode()
+                info = tarfile.TarInfo(f"repo-{SHA}/skills/foo/SKILL.md")
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+        with self.assertRaises(SourceError) as caught:
+            self.fetch("skills/foo", data=buffer.getvalue())
+        self.assertEqual(str(caught.exception), "ambiguous skill in archive: 2 entries at skills/foo/SKILL.md")
+
+    def test_validate_repo_path(self):
+        from skill_gate.source import validate_repo_path
+        self.assertEqual(validate_repo_path("plugins/caveman/skills/caveman", "caveman"), "plugins/caveman/skills/caveman")
+        self.assertEqual(validate_repo_path("caveman", "caveman"), "caveman")
+        self.assertEqual(validate_repo_path("a.b/c_d/e-f/caveman", "caveman"), "a.b/c_d/e-f/caveman")
+        with self.assertRaises(SourceError):
+            validate_repo_path("x/caveman", "other")
+
 
 if __name__ == "__main__":
     unittest.main()

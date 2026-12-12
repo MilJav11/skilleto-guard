@@ -11,15 +11,22 @@ The policy file is owner-editable, but it cannot go below these floors:
 - the scanner must be pinned (`scanners.skillspector.pin`: version, commit, repository);
 - the REVIEW threshold is MEDIUM or stricter;
 - only the skill-gate content rules (`rule.*`) can be switched off; structure, source and scanner findings cannot.
+
+Owner override (G4d R5, `skill-gate install ... --override "<reason>"`): `override_blockers` decides whether a BLOCK may be
+installed anyway. Only when EVERY blocking finding is a SkillSpector issue (source `skillspector`, rule
+`skillspector.<id>`, a content category) of severity HIGH or lower. Never for CRITICAL (owner, 2026-12-12), our own
+structure/source/rule findings, or scanner errors, pins and partial scans. The floors above are unchanged: an override is a
+recorded, per-install exception, not a policy change.
 """
 
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .model import CATEGORIES, SEVERITIES, SEVERITY_RANK, Finding, PolicyError
+from .model import CATEGORIES, SEVERITIES, SEVERITY_RANK, Finding, GateError, PolicyError
 from .scanner_pin import SHA, VERSION_LINE, normalize_repository
 
 FLOOR_BLOCK_SEVERITIES = frozenset({"CRITICAL"})
@@ -37,12 +44,24 @@ _REVIEW_KEYS = {"min_severity", "categories"}
 _SCANNER_KEYS = {"required", "command", "timeout_seconds", "pin"}
 _PIN_KEYS = {"version", "commit", "repository"}
 
+# G4d R5: owner override.
+OVERRIDE_MAX_SEVERITY = "HIGH"  # owner decision 2026-12-12: CRITICAL scanner findings are never overridable
+OVERRIDE_REASON_MIN = 10
+OVERRIDE_REASON_MAX = 300
+# Shell metacharacters (the Claude Code hook denies an --override reason with them) and the ledger separator `|`.
+OVERRIDE_REASON_FORBIDDEN = frozenset("$`\\;&|<>()")
+_SCANNER_SOURCE = "skillspector"
+_SCANNER_RULE = re.compile(r"skillspector\.[A-Z][A-Z0-9]*(?:-[0-9]+)?")
+# Categories that describe the scan itself or our own checks, never a scanner content issue.
+_NOT_OVERRIDABLE_CATEGORIES = FLOOR_BLOCK_CATEGORIES | {"scanner_partial", "structure"}
+
 
 @dataclass(frozen=True)
 class Verdict:
     verdict: str
     reasons: tuple[str, ...] = ()
     groups: dict[str, list[Finding]] = field(default_factory=dict)
+    blocking: tuple[Finding, ...] = ()  # G4d R5: the findings that made it BLOCK (not part of to_dict)
 
     def to_dict(self) -> dict:
         return {
@@ -203,4 +222,39 @@ def evaluate(findings: list[Finding], policy: dict) -> Verdict:
     groups: dict[str, list[Finding]] = {}
     for finding in sorted(kept, key=lambda f: (-f.rank, f.category, f.file or "", f.line or 0, f.rule)):
         groups.setdefault(finding.category, []).append(finding)
-    return Verdict(verdict=verdict, reasons=reasons, groups=groups)
+    return Verdict(verdict=verdict, reasons=reasons, groups=groups, blocking=tuple(blocking))
+
+
+def _overridable(finding: Finding) -> bool:
+    return (finding.source == _SCANNER_SOURCE
+            and _SCANNER_RULE.fullmatch(finding.rule) is not None
+            and finding.category not in _NOT_OVERRIDABLE_CATEGORIES
+            and finding.rank <= SEVERITY_RANK[OVERRIDE_MAX_SEVERITY])
+
+
+def override_blockers(findings: list[Finding], policy: dict) -> tuple[str, ...]:
+    """Why an owner override is impossible for these findings; an empty tuple means it is allowed.
+
+    Allowed only for a BLOCK whose every blocking finding is a SkillSpector content issue of severity HIGH or lower.
+    Fail closed: anything else (including a PASS or REVIEW verdict) returns at least one reason.
+    """
+    verdict = evaluate(findings, policy)
+    if verdict.verdict != "BLOCK":
+        return (f"verdict is {verdict.verdict}, not BLOCK; there is nothing to override",)
+    return tuple(_describe("not overridable", f) for f in verdict.blocking if not _overridable(f))
+
+
+def validate_override_reason(reason: object) -> str:
+    """The owner's override reason, stripped: 10-300 printable characters, no shell metacharacters, no `|`."""
+    if not isinstance(reason, str):
+        raise GateError("override reason must be text")
+    text = reason.strip()
+    if not OVERRIDE_REASON_MIN <= len(text) <= OVERRIDE_REASON_MAX:
+        raise GateError(f"override reason must be {OVERRIDE_REASON_MIN} to {OVERRIDE_REASON_MAX} characters, "
+                        f"not {len(text)}")
+    if not all(ch.isprintable() for ch in text):
+        raise GateError("override reason must be one line of printable characters")
+    bad = sorted(set(text) & OVERRIDE_REASON_FORBIDDEN)
+    if bad:
+        raise GateError(f"override reason must not contain {' '.join(bad)} (shell characters or the ledger separator)")
+    return text

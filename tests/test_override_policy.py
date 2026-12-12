@@ -1,0 +1,174 @@
+"""G4d R5: the owner override decision in policy.py (written by Claude, security-critical).
+
+Owner decisions (2026-12-12): an override can install a BLOCK only if EVERY blocking finding is a SkillSpector issue
+(`source == "skillspector"`, rule `skillspector.<id>`) of severity HIGH or lower. CRITICAL scanner findings, structure.*,
+source.*, rule.*, scanner.error, scanner.unpinned and scanner.partial are never overridable."""
+
+import unittest
+
+from skill_gate.model import Finding, GateError
+from skill_gate.policy import (
+    OVERRIDE_REASON_FORBIDDEN, evaluate, override_blockers, validate_override_reason,
+)
+from skill_gate.scanner_map import map_rule
+from tests.helpers import default_policy
+
+
+def scanner(rule_id, severity="HIGH", category=None):
+    return Finding(f"skillspector.{rule_id}", severity, category or map_rule(rule_id), "m", file="SKILL.md", line=3,
+                   source="skillspector")
+
+
+def ours(rule, severity, category):
+    return Finding(rule, severity, category, "m", file="SKILL.md")
+
+
+class VerdictBlockingTest(unittest.TestCase):
+    def test_verdict_lists_blocking_findings(self):
+        block = scanner("E2")
+        review = scanner("LP3", "MEDIUM")
+        verdict = evaluate([review, block], default_policy())
+        self.assertEqual(verdict.verdict, "BLOCK")
+        self.assertEqual(verdict.blocking, (block,))
+        self.assertEqual(evaluate([review], default_policy()).blocking, ())
+        # to_dict keeps its shape (the CLI JSON does not change because of this field).
+        self.assertEqual(set(verdict.to_dict()), {"verdict", "reasons", "groups"})
+
+
+class OverrideBlockersTest(unittest.TestCase):
+    def blockers(self, *findings):
+        return override_blockers(list(findings), default_policy())
+
+    def test_high_scanner_issues_are_overridable(self):
+        # The calibration cases: E2, AS1 (skill-creator), PE3/E4 (systematic-debugging), RA1/AS1 (writing-skills), AE1.
+        for rule_id in ("E2", "AS1", "PE3", "E4", "RA1", "AE1", "P1", "YR4", "ZZ9"):
+            with self.subTest(rule_id=rule_id):
+                self.assertEqual(evaluate([scanner(rule_id)], default_policy()).verdict, "BLOCK")
+                self.assertEqual(self.blockers(scanner(rule_id)), ())
+        self.assertEqual(self.blockers(scanner("E2"), scanner("AS1"), scanner("LP3", "MEDIUM"),
+                                       ours("rule.network_script", "MEDIUM", "network")), ())
+
+    def test_critical_scanner_issues_are_not_overridable(self):
+        # Owner answer 2026-12-12: no override for CRITICAL (e.g. YR1-4 signatures, AST8).
+        for rule_id in ("YR1", "AST8", "TM1", "AR2"):
+            with self.subTest(rule_id=rule_id):
+                reasons = self.blockers(scanner(rule_id, "CRITICAL"))
+                self.assertEqual(len(reasons), 1)
+                self.assertIn(f"skillspector.{rule_id}", reasons[0])
+                self.assertIn("CRITICAL", reasons[0])
+
+    def test_our_own_findings_are_never_overridable(self):
+        cases = [
+            ours("structure.symlink_escape", "CRITICAL", "structure"),
+            ours("structure.binary", "CRITICAL", "structure"),
+            ours("structure.invalid_name", "CRITICAL", "structure"),
+            ours("structure.minified", "HIGH", "obfuscation"),
+            ours("source.unsafe_archive", "CRITICAL", "structure"),
+            ours("rule.hooks_network", "HIGH", "remote_code_execution"),
+            ours("rule.secret_paths", "HIGH", "credential_access"),
+            ours("rule.curl_pipe_shell", "HIGH", "remote_code_execution"),
+            Finding("scanner.error", "CRITICAL", "scanner_error", "m", source="skillspector"),
+            Finding("scanner.unpinned", "CRITICAL", "scanner_error", "m", source="skillspector"),
+        ]
+        for finding in cases:
+            with self.subTest(rule=finding.rule):
+                self.assertEqual(evaluate([finding], default_policy()).verdict, "BLOCK")
+                reasons = self.blockers(scanner("E2"), finding)
+                self.assertEqual(len(reasons), 1, reasons)
+                self.assertIn(finding.rule, reasons[0])
+
+    def test_forged_scanner_shapes_are_not_overridable(self):
+        forged = [
+            # skillspector-looking rule from our own code (wrong source)
+            Finding("skillspector.E2", "HIGH", "credential_access", "m", source="skill-gate"),
+            # right source, wrong rule prefix or shape
+            Finding("rule.E2", "HIGH", "credential_access", "m", source="skillspector"),
+            Finding("skillspector.", "HIGH", "credential_access", "m", source="skillspector"),
+            Finding("skillspector.e2", "HIGH", "credential_access", "m", source="skillspector"),
+            Finding("skillspector.E2 x", "HIGH", "credential_access", "m", source="skillspector"),
+            Finding("skillspector.E2.x", "HIGH", "credential_access", "m", source="skillspector"),
+            Finding("skillspector.scanner.error", "HIGH", "scanner_error", "m", source="skillspector"),
+            # scanner categories that are about the scan itself
+            Finding("skillspector.X1", "HIGH", "scanner_error", "m", source="skillspector"),
+            Finding("skillspector.X1", "HIGH", "source", "m", source="skillspector"),
+        ]
+        for finding in forged:
+            with self.subTest(rule=finding.rule, source=finding.source, category=finding.category):
+                self.assertEqual(evaluate([finding], default_policy()).verdict, "BLOCK")
+                self.assertEqual(len(self.blockers(finding)), 1)
+        # Categories that only block when the owner's policy lists them: blocked through the policy, still not overridable.
+        policy = default_policy()
+        policy["block"]["categories"] += ["structure", "scanner_partial"]
+        for category in ("structure", "scanner_partial"):
+            with self.subTest(category=category):
+                finding = Finding("skillspector.X1", "HIGH", category, "m", source="skillspector")
+                self.assertEqual(evaluate([finding], policy).verdict, "BLOCK")
+                self.assertEqual(len(override_blockers([finding], policy)), 1)
+        # The same HIGH content issue blocked only through the owner's policy (privilege added) IS overridable.
+        policy["block"]["high_in_categories"] += ["privilege"]
+        self.assertEqual(override_blockers([scanner("TM1")], policy), ())
+
+    def test_rule_ids_with_digits_and_dash_are_scanner_rules(self):
+        for rule_id in ("SSD-1", "SDI-4", "AST10", "SSRF1", "SC10"):
+            with self.subTest(rule_id=rule_id):
+                self.assertEqual(self.blockers(scanner(rule_id, "HIGH", "exfiltration")), ())
+
+    def test_nothing_to_override_when_not_blocked(self):
+        for findings, verdict in (([], "PASS"), ([scanner("LP3", "MEDIUM")], "REVIEW")):
+            with self.subTest(verdict=verdict):
+                reasons = self.blockers(*findings)
+                self.assertEqual(reasons, (f"verdict is {verdict}, not BLOCK; there is nothing to override",))
+
+    def test_disabled_rules_do_not_count(self):
+        policy = default_policy()
+        policy["disabled_rules"] = ["rule.secret_paths"]
+        findings = [scanner("E2"), ours("rule.secret_paths", "HIGH", "credential_access")]
+        self.assertEqual(override_blockers(findings, policy), ())
+
+    def test_every_non_overridable_finding_is_listed(self):
+        reasons = self.blockers(scanner("E2"), ours("structure.binary", "CRITICAL", "structure"),
+                                scanner("YR1", "CRITICAL"), Finding("scanner.error", "CRITICAL", "scanner_error", "m",
+                                                                     source="skillspector"))
+        self.assertEqual(len(reasons), 3)
+        self.assertTrue(all(r.startswith("not overridable: ") for r in reasons), reasons)
+
+    def test_policy_is_validated(self):
+        from skill_gate.model import PolicyError
+        policy = default_policy()
+        policy["block"]["severities"] = []
+        with self.assertRaises(PolicyError):
+            override_blockers([scanner("E2")], policy)
+
+    def test_non_findings_are_refused(self):
+        from skill_gate.model import PolicyError
+        with self.assertRaises(PolicyError):
+            override_blockers([{"rule": "skillspector.E2"}], default_policy())
+
+
+class OverrideReasonTest(unittest.TestCase):
+    def test_valid_reasons_are_stripped(self):
+        self.assertEqual(validate_override_reason("  docs example, not run  "), "docs example, not run")
+        self.assertEqual(validate_override_reason("x" * 10), "x" * 10)
+        self.assertEqual(validate_override_reason("y" * 300), "y" * 300)
+        self.assertEqual(validate_override_reason("E2 copies env for claude -p: reviewed, ok"),
+                         "E2 copies env for claude -p: reviewed, ok")
+        self.assertEqual(validate_override_reason("príklad v dokumentácii: OK"), "príklad v dokumentácii: OK")
+
+    def test_invalid_reasons(self):
+        bad = ["", "   ", "short", "x" * 9, "  " + "x" * 9 + "  ", "y" * 301, None, 7, ["reason is long enough"],
+               "line one is ok\nline two", "tab\tinside reason", "carriage\rreturn here", "bell\x07 in reason",
+               "escape \x1b[31m red", "zero width​ reason"]
+        bad += [f"reason with {c} inside" for c in sorted(OVERRIDE_REASON_FORBIDDEN)]
+        for value in bad:
+            with self.subTest(value=value):
+                with self.assertRaises(GateError) as caught:
+                    validate_override_reason(value)
+                self.assertTrue(str(caught.exception).startswith("override reason"), str(caught.exception))
+
+    def test_forbidden_characters(self):
+        # Shell metacharacters (the hook denies them, so the CLI refuses them too) and the ledger separator.
+        self.assertEqual(OVERRIDE_REASON_FORBIDDEN, frozenset("$`\\;&|<>()"))
+
+
+if __name__ == "__main__":
+    unittest.main()

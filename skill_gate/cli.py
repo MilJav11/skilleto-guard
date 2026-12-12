@@ -73,13 +73,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("check", help="check a skill source without installing it")
     p.add_argument("source")
     p.add_argument("--skill", required=True)
+    p.add_argument("--path", default=None)
 
-    p = sub.add_parser("install", help="install a checked skill into a skill folder")
+    p = sub.add_parser("install", help="install a checked skill into a skill folder", allow_abbrev=False)
     p.add_argument("source")
     p.add_argument("--skill", required=True)
+    p.add_argument("--path", default=None)
     p.add_argument("--scope", required=True, choices=("project", "user"))
     p.add_argument("--token", required=True)
     p.add_argument("--accept-review", action="store_true")
+    p.add_argument("--override", default=None)
     p.add_argument("--project", default=".")
 
     p = sub.add_parser("uninstall", help="remove an installed skill using the lock")
@@ -124,20 +127,45 @@ def _scopes(scope: str) -> list[str]:
 
 
 def _cmd_check(args, rt, stdout, stderr) -> int:
-    result = gate_check(args.source, args.skill, rt)
+    result = gate_check(args.source, args.skill, rt, path=args.path)
     _emit(result.to_dict(), stdout)
     verdict = result.verdict.verdict
     print(f"verdict: {verdict}", file=stderr)
     print(f"source: {result.source}@{result.sha}", file=stderr)
     print(f"skill: {result.skill_path}", file=stderr)
-    print(f"token: {result.token}", file=stderr)
-    for category, findings in list(result.verdict.groups.items())[:3]:
+    if not (verdict == "BLOCK" and not result.overridable):
+        print(f"token: {result.token}", file=stderr)
+    for category, findings in result.verdict.groups.items():
         top = findings[0]
-        print(_safe(f"{category}: {top.rule} ({top.severity}) {top.message}"), file=stderr)
+        where = top.file or "-"
+        if top.line is not None:
+            where += f":{top.line}"
+        n = len(findings)
+        print(_safe(f"{category}: {n} finding{'' if n == 1 else 's'}; "
+                    f"top: {top.rule} ({top.severity}) at {where}: {top.message[:160]}"), file=stderr)
     if verdict == "BLOCK":
         print("installation is refused: BLOCK", file=stderr)
+        if result.overridable:
+            print("owner override possible: every blocking finding is a scanner issue (HIGH or lower); read them, then run:",
+                  file=stderr)
+            hint = f"skill-gate install {args.source} --skill {args.skill}"
+            if args.path is not None:
+                hint += f" --path {args.path}"
+            hint += f' --scope project --token {result.token} --override "<reason>"'
+            print(hint, file=stderr)
+        else:
+            blockers = result.override_blockers
+            n = len(blockers)
+            print(f"no override possible ({n} finding{'' if n == 1 else 's'} cannot be overridden):", file=stderr)
+            for reason in blockers[:5]:
+                print(_safe("  " + reason), file=stderr)
+            if n > 5:
+                print(f"  +{n - 5} more", file=stderr)
     else:
-        hint = f"skill-gate install {args.source} --skill {args.skill} --scope project --token {result.token}"
+        hint = f"skill-gate install {args.source} --skill {args.skill}"
+        if args.path is not None:
+            hint += f" --path {args.path}"
+        hint += f" --scope project --token {result.token}"
         if verdict == "REVIEW":
             hint += " --accept-review"
         print(hint, file=stderr)
@@ -146,9 +174,12 @@ def _cmd_check(args, rt, stdout, stderr) -> int:
 
 def _cmd_install(args, rt, stdout, stderr) -> int:
     entry = gate_install(args.source, args.skill, args.scope, args.token, rt, args.project,
-                         accept_review=args.accept_review)
+                         accept_review=args.accept_review, path=args.path, override=args.override)
     _emit(entry, stdout)
-    print(f"installed {entry['name']} ({entry['verdict']}) into {entry['path']}", file=stderr)
+    if "override" in entry:
+        print(f"installed {entry['name']} ({entry['verdict']}, owner override) into {entry['path']}", file=stderr)
+    else:
+        print(f"installed {entry['name']} ({entry['verdict']}) into {entry['path']}", file=stderr)
     return 0
 
 

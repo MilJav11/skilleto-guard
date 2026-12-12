@@ -35,13 +35,56 @@ class StructureTest(TempDirTest):
         self.assertEqual(rules(report)["structure.frontmatter"].severity, "CRITICAL")
 
     def test_name_mismatch(self):
-        for name_in_file, expected in [("other", "demo"), ("demo", "other")]:
-            report = check_structure(self.skill({"SKILL.md": skill_md(name_in_file)}, name="demo"), expected, self.limits)
-            self.assertEqual(rules(report)["structure.name_mismatch"].severity, "CRITICAL")
-            self.tmp.joinpath("demo", "SKILL.md").unlink()
-        no_name = "---\ndescription: d\n---\n"
-        report = check_structure(self.skill({"SKILL.md": no_name}), "demo", self.limits)
-        self.assertIn("structure.name_mismatch", rules(report))
+        # G4d R6 (owner decision): a VALID frontmatter name that differs from the folder is MEDIUM (REVIEW); the skill is
+        # installed under the folder name (--skill).
+        report = check_structure(self.skill({"SKILL.md": skill_md("vendor-demo")}, name="demo"), "demo", self.limits)
+        finding = rules(report)["structure.name_mismatch"]
+        self.assertEqual((finding.severity, finding.category, finding.file), ("MEDIUM", "structure", "SKILL.md"))
+        self.assertEqual(finding.message, "frontmatter name 'vendor-demo' differs from the folder name 'demo'; "
+                                          "skill-gate installs it under the folder name 'demo' (--skill)")
+        self.assertEqual([f.rule for f in report.findings if f.severity != "LOW"], ["structure.name_mismatch"])
+        from skill_gate.policy import evaluate
+        self.assertEqual(evaluate(report.findings, default_policy()).verdict, "REVIEW")
+
+    def test_matching_name_has_no_finding(self):
+        report = check_structure(self.skill({"SKILL.md": skill_md("demo")}, name="demo"), "demo", self.limits)
+        self.assertNotIn("structure.name_mismatch", rules(report))
+        self.assertNotIn("structure.invalid_name", rules(report))
+        self.assertNotIn("structure.folder_mismatch", rules(report))
+
+    def test_folder_must_equal_the_requested_name(self):
+        report = check_structure(self.skill({"SKILL.md": skill_md("demo")}, name="demo"), "other", self.limits)
+        finding = rules(report)["structure.folder_mismatch"]
+        self.assertEqual((finding.severity, finding.category), ("CRITICAL", "structure"))
+        self.assertNotIn("structure.name_mismatch", rules(report))
+
+    def test_missing_or_invalid_name_blocks(self):
+        cases = {
+            "missing": "---\ndescription: d\n---\n",
+            "empty": "---\nname: \ndescription: d\n---\n",
+            "uppercase": skill_md("Demo"),
+            "space": skill_md("de mo"),
+            "leading hyphen": skill_md("-demo"),
+            "path": skill_md("../demo"),
+            "slash": skill_md("a/demo"),
+            "too long": skill_md("d" * 65),
+            "underscore": skill_md("de_mo"),
+            "dot": skill_md("de.mo"),
+        }
+        for label, text in cases.items():
+            with self.subTest(case=label):
+                root = self.skill({"SKILL.md": text}, name="demo")
+                report = check_structure(root, "demo", self.limits)
+                finding = rules(report)["structure.invalid_name"]
+                self.assertEqual((finding.severity, finding.category), ("CRITICAL", "structure"))
+                self.assertNotIn("structure.name_mismatch", rules(report))
+                (root / "SKILL.md").unlink()
+
+    def test_longest_valid_name_is_only_a_mismatch(self):
+        name = "d" * 64
+        report = check_structure(self.skill({"SKILL.md": skill_md(name)}, name="demo"), "demo", self.limits)
+        self.assertEqual(rules(report)["structure.name_mismatch"].severity, "MEDIUM")
+        self.assertNotIn("structure.invalid_name", rules(report))
 
     def test_no_description(self):
         report = check_structure(self.skill({"SKILL.md": "---\nname: demo\n---\nx\n"}), "demo", self.limits)

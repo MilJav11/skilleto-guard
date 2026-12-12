@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .frontmatter import FrontmatterError, parse_frontmatter
-from .model import Finding
+from .model import Finding, GateError, validate_skill_name
 from .treehash import list_entries
 
 ARCHIVE_SUFFIXES = (
@@ -32,6 +32,15 @@ def _is_archive(path: str) -> bool:
     if lower.endswith(".tar.gz"):
         return True
     return lower.endswith(ARCHIVE_SUFFIXES)
+
+
+def _valid_name(name) -> bool:
+    # Review fix (Claude, G4d-R6): the executor wrote try/except/elif, which is not valid Python.
+    try:
+        validate_skill_name(name)
+    except GateError:
+        return False
+    return True
 
 
 def _check_skill_md(root: Path, expected_name: str, report: StructureReport) -> None:
@@ -60,14 +69,35 @@ def _check_skill_md(root: Path, expected_name: str, report: StructureReport) -> 
         )
         return
     report.frontmatter.update(frontmatter)
+    folder = Path(root).name
     name = frontmatter.get("name", "")
-    if not name or name != expected_name or name != Path(root).name:
+    if expected_name != folder:
+        report.findings.append(
+            Finding(
+                "structure.folder_mismatch",
+                "CRITICAL",
+                "structure",
+                f"folder name {folder!r} is not the requested skill name {expected_name!r}",
+                file="SKILL.md",
+            )
+        )
+    elif not _valid_name(name):
+        report.findings.append(
+            Finding(
+                "structure.invalid_name",
+                "CRITICAL",
+                "structure",
+                f"frontmatter name {name!r} is missing or invalid (lowercase letters, digits, hyphens; max 64)",
+                file="SKILL.md",
+            )
+        )
+    elif name != folder:
         report.findings.append(
             Finding(
                 "structure.name_mismatch",
-                "CRITICAL",
+                "MEDIUM",
                 "structure",
-                f"frontmatter name {name!r} must equal both the expected name {expected_name!r} and the folder name {Path(root).name!r}",
+                f"frontmatter name {name!r} differs from the folder name {folder!r}; skill-gate installs it under the folder name {folder!r} (--skill)",
                 file="SKILL.md",
             )
         )

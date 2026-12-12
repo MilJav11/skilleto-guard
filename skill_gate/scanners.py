@@ -2,6 +2,9 @@
 
 Every side effect is injected through ``runner`` and ``identify`` so unit tests
 need no scanner binary and no installation metadata.
+
+G4d R1: a scan that is partial only for allowlisted ledger reasons (see
+PARTIAL_ALLOWED_REASONS) becomes a scanner.partial REVIEW finding, not a scanner error.
 """
 
 from __future__ import annotations
@@ -28,6 +31,9 @@ _SEVERITY_MAP = {
     "high": "HIGH",
     "critical": "CRITICAL",
 }
+
+# G4d R1 (owner decision): ledger reasons that make a partial scan harmless enough for REVIEW instead of scanner.error.
+PARTIAL_ALLOWED_REASONS = frozenset({"static_parse_limit", "reference_missing"})
 
 
 @dataclass(frozen=True)
@@ -110,17 +116,47 @@ def _partial_reasons(completeness: dict) -> list[str]:
     return reasons
 
 
+def _partial_suffix(reasons: list[str]) -> str:
+    """The shared "<path>: <code>, ..." list: at most 5 reasons, then ", +N more"."""
+    shown = reasons[:5]
+    suffix = ", ".join(shown)
+    omitted = len(reasons) - len(shown)
+    if omitted > 0:
+        suffix += f", +{omitted} more"
+    return suffix
+
+
 def _partial_message(reasons: list[str]) -> str:
     message = "unexpected skillspector report: analysis is not complete"
     if reasons:
-        shown = reasons[:5]
-        suffix = ", ".join(shown)
-        omitted = len(reasons) - len(shown)
-        if omitted > 0:
-            suffix += f", +{omitted} more"
-        message += f"; partial: {suffix}"
+        message += f"; partial: {_partial_suffix(reasons)}"
     # Review fix (Claude): reason codes are not cut, so cap the whole message (untrusted text from the scanned skill).
     return message[:400]
+
+
+def _partial_is_allowed(completeness: dict) -> bool:
+    """G4d R1: True only if every RAW ledger_exceptions entry is an allowlisted, non-fatal partial.
+
+    Reads completeness.get("ledger_exceptions") directly (never the deduplicated _partial_reasons
+    output) so a malformed entry fails closed instead of being dropped.
+    """
+    ledger = completeness.get("ledger_exceptions")
+    if not isinstance(ledger, list) or not ledger:
+        return False
+    for entry in ledger:
+        if not isinstance(entry, dict):
+            return False
+        code = entry.get("reason_code")
+        if not isinstance(code, str) or code not in PARTIAL_ALLOWED_REASONS:
+            return False
+        if entry.get("outcome") != "partial":
+            return False
+        if entry.get("fatal") is not False:
+            return False
+        path = entry.get("path")
+        if not isinstance(path, str) or not path:
+            return False
+    return True
 
 
 def _cap(finding: Finding) -> Finding:
@@ -132,11 +168,12 @@ def _cap(finding: Finding) -> Finding:
     )
 
 
-def _parse_report(data, pin: dict) -> tuple[list[Finding], str | None, list[str] | None]:
-    """Validates the v2.13.9 report. Returns (findings, version_mismatch_message, partial_reasons).
+def _parse_report(data, pin: dict) -> tuple[list[Finding], str | None, list[str] | None, bool]:
+    """Validates the v2.13.9 report. Returns (findings, version_mismatch_message, partial_reasons, partial_allowed).
 
     partial_reasons is a list of reason strings for a partial (is_complete false) report and None for a
-    complete one. Raises ValueError on any schema violation.
+    complete one; partial_allowed is True only for a partial report whose raw ledger is fully allowlisted
+    (G4d R1), False otherwise. Raises ValueError on any schema violation.
     """
     if not isinstance(data, dict):
         raise ValueError("top level is not an object")
@@ -170,12 +207,14 @@ def _parse_report(data, pin: dict) -> tuple[list[Finding], str | None, list[str]
         findings.append(_issue_finding(item))
     completeness = data.get("analysis_completeness")
     partial_reasons = None
+    partial_allowed = False
     if not isinstance(completeness, dict) or completeness.get("is_complete") is not True:
         if isinstance(completeness, dict) and completeness.get("is_complete") is False:
             partial_reasons = _partial_reasons(completeness)
+            partial_allowed = _partial_is_allowed(completeness)
         else:
             raise ValueError("analysis is not complete")
-    return findings, version_mismatch, partial_reasons
+    return findings, version_mismatch, partial_reasons, partial_allowed
 
 
 def run_skillspector(skill_dir, command: str, timeout: int, runner: Runner, workdir, pin: dict, identify: Identify) -> ScanResult:
@@ -226,12 +265,17 @@ def run_skillspector(skill_dir, command: str, timeout: int, runner: Runner, work
     except ValueError:
         return _error_result(scanner, "unexpected skillspector report: output is not valid JSON")
     try:
-        findings, version_mismatch, partial_reasons = _parse_report(data, pin)
+        findings, version_mismatch, partial_reasons, partial_allowed = _parse_report(data, pin)
     except ValueError as exc:
         return _error_result(scanner, f"unexpected skillspector report: {exc}")
     if version_mismatch:
         return _unpinned_result(scanner, version_mismatch)
     if partial_reasons is not None:
+        if partial_allowed:
+            # G4d R1: partial only for allowlisted reasons -> REVIEW finding, issues keep full severity.
+            message = ("partial scan: some files were not fully inspected; partial: " + _partial_suffix(partial_reasons))[:400]
+            partial = _finding("scanner.partial", "MEDIUM", "scanner_partial", message)
+            return ScanResult(findings=[partial, *findings], scanner=scanner)
         error = _finding("scanner.error", "CRITICAL", "scanner_error", _partial_message(partial_reasons))
         return ScanResult(findings=[error, *[_cap(f) for f in findings]], scanner=scanner)
     return ScanResult(findings=findings, scanner=scanner)

@@ -1,13 +1,14 @@
 import json
 import os
 import unittest
+from dataclasses import replace
 
 from skill_gate.gate import CheckResult, InstallRefused, Runtime, audit, check, install, list_installed, make_token, uninstall
 from skill_gate.model import GateError
 from skill_gate.state import Paths, load_lock
 from skill_gate.treehash import tree_hash
 from tests.helpers import (
-    PINNED_IDENTITY, SHA, FakeScanner, TempDirTest, default_policy, fixed_now, ls_remote_output, materialize, policy_without_scanner,
+    PINNED_IDENTITY, SHA, SHA2, FakeScanner, TempDirTest, default_policy, fixed_now, ls_remote_output, materialize, policy_without_scanner,
     real_exit_code, real_report, repo_tarball, skillspector_issue, skillspector_report,
 )
 
@@ -109,6 +110,28 @@ class CheckTest(GateTestCase):
         self.assertEqual(shown, [("scanner.error", "CRITICAL"), ("skillspector.AE1", "LOW"), ("skillspector.SC9", "LOW")])
         self.assertEqual([f.rule for f in result.verdict.groups["obfuscation"]], ["skillspector.AE1", "skillspector.SC9"])
 
+    def test_allowed_partial_scan_is_review_end_to_end(self):
+        # G4d R1: a partial scan whose only reasons are allowlisted is REVIEW (scanner.partial MEDIUM), not BLOCK.
+        self.publish("clean")
+        report = real_report("clean")
+        report["analysis_completeness"].update(is_complete=False, status="partial", ledger_exceptions=[
+            {"outcome": "partial", "phase": "static", "reason_code": "static_parse_limit", "message": "m",
+             "path": "SKILL.md", "start_line": None, "end_line": None, "fatal": False}])
+        self.scanner.report = report
+        result = check("owner/repo", "clean", self.runtime())
+        self.assertEqual(result.verdict.verdict, "REVIEW", result.verdict.reasons)
+        self.assertEqual([f.rule for f in result.verdict.groups["scanner_partial"]], ["scanner.partial"])
+
+    def test_frontmatter_name_differs_from_folder_is_review(self):
+        # G4d R6: react-best-practices case: folder `clean`, frontmatter `vendor-clean`; installed under the folder name.
+        source = self.publish("clean")
+        text = (source / "SKILL.md").read_text(encoding="utf-8").replace("name: clean", "name: vendor-clean", 1)
+        (source / "SKILL.md").write_text(text, encoding="utf-8")
+        self.archives[SHA] = repo_tarball({"skills/clean": source})
+        result = check("owner/repo", "clean", self.runtime())
+        self.assertEqual(result.verdict.verdict, "REVIEW", result.verdict.reasons)
+        self.assertEqual([f.rule for f in result.verdict.groups["structure"]], ["structure.name_mismatch"])
+
     def test_unpinned_scanner_blocks_before_scanning(self):
         self.publish("clean")
         rt = self.runtime()
@@ -181,7 +204,8 @@ class InstallTest(GateTestCase):
         self.assertEqual(tree_hash(target), result.tree_hash)
         entry = load_lock(self.project / "skill-gate.lock.json")["skills"]["clean"]
         self.assertEqual(entry, record)
-        expected = {"name": "clean", "source": "github.com/owner/repo", "sha": SHA, "tree_hash": result.tree_hash,
+        expected = {"name": "clean", "source": "github.com/owner/repo", "sha": SHA, "skill_path": "skills/clean",
+                    "tree_hash": result.tree_hash,
                     "scope": "project", "path": str(target), "installed_at": "2026-12-12T10:00:00Z", "verdict": "PASS",
                     "accept_review": False, "scanners": result.scanners, "backup": None}
         self.assertEqual(entry, expected)
@@ -248,6 +272,243 @@ class InstallTest(GateTestCase):
         os.symlink(self.tmp, skills / "clean")
         with self.assertRaises(GateError):
             install("owner/repo", "clean", "project", result.token, self.runtime(), self.project)
+
+
+class RepoPathGateTest(GateTestCase):
+    """G4d R2: --path flows through check and install and is recorded in the lock."""
+
+    def publish_twice(self):
+        first = materialize("clean", self.tmp / "first", "clean")
+        second = materialize("clean", self.tmp / "second", "clean")
+        (second / "extra.md").write_text("second copy\n", encoding="utf-8")
+        self.archives[SHA] = repo_tarball({"skills/clean": first, "plugins/x/skills/clean": second})
+
+    def test_check_needs_path_when_ambiguous(self):
+        self.publish_twice()
+        with self.assertRaises(GateError) as caught:
+            check("owner/repo", "clean", self.runtime())
+        self.assertIn("pick one with --path", str(caught.exception))
+        result = check("owner/repo", "clean", self.runtime(), path="plugins/x/skills/clean")
+        self.assertEqual((result.verdict.verdict, result.skill_path), ("PASS", "plugins/x/skills/clean"))
+        self.assertIn("extra.md", result.files)
+        self.assertEqual(check("owner/repo", "clean", self.runtime(), path="skills/clean").files, ["SKILL.md"])
+
+    def test_install_with_path_records_it_in_the_lock(self):
+        self.publish_twice()
+        result = check("owner/repo", "clean", self.runtime(), path="plugins/x/skills/clean")
+        entry = install("owner/repo", "clean", "project", result.token, self.runtime(), self.project,
+                        path="plugins/x/skills/clean")
+        self.assertEqual(entry["skill_path"], "plugins/x/skills/clean")
+        lock = load_lock(self.project / "skill-gate.lock.json")
+        self.assertEqual(lock["skills"]["clean"]["skill_path"], "plugins/x/skills/clean")
+        self.assertTrue((self.project / ".claude/skills/clean/extra.md").exists())
+
+    def test_install_token_of_one_path_does_not_install_the_other(self):
+        self.publish_twice()
+        token = check("owner/repo", "clean", self.runtime(), path="plugins/x/skills/clean").token
+        with self.assertRaises(InstallRefused):
+            install("owner/repo", "clean", "project", token, self.runtime(), self.project, path="skills/clean")
+        with self.assertRaises(GateError):
+            install("owner/repo", "clean", "project", token, self.runtime(), self.project)
+        self.assertFalse((self.project / ".claude/skills/clean").exists())
+
+    def test_lock_records_skill_path_without_path_too(self):
+        self.publish("clean")
+        result = check("owner/repo", "clean", self.runtime())
+        entry = install("owner/repo", "clean", "project", result.token, self.runtime(), self.project)
+        self.assertEqual(entry["skill_path"], "skills/clean")
+
+
+class OverrideInstallTest(GateTestCase):
+    """G4d R5: `install --override "<reason>"` installs a BLOCK only when policy.override_blockers allows it."""
+
+    REASON = "docs example, reviewed by the owner"
+
+    def blocked(self, *issues):
+        if not (self.tmp / "published" / "clean").exists():
+            self.publish("clean")
+        self.scanner.report = skillspector_report(list(issues))
+        result = check("owner/repo", "clean", self.runtime())
+        self.assertEqual(result.verdict.verdict, "BLOCK")
+        return result
+
+    def install(self, token, **kwargs):
+        return install("owner/repo", "clean", "project", token, self.runtime(), self.project, **kwargs)
+
+    def nothing_installed(self):
+        self.assertFalse((self.project / ".claude/skills/clean").exists())
+        self.assertFalse((self.project / "skill-gate.lock.json").exists())
+        self.assertFalse((self.project / "skills-ledger.md").exists())
+
+    def test_block_without_override_is_refused(self):
+        result = self.blocked(skillspector_issue("E2", "HIGH"))
+        with self.assertRaises(InstallRefused):
+            self.install(result.token)
+        self.nothing_installed()
+
+    def test_overridable_block_installs_and_is_recorded(self):
+        result = self.blocked(skillspector_issue("E2", "HIGH"), skillspector_issue("AS1", "HIGH", line=4),
+                              skillspector_issue("LP3", "MEDIUM"))
+        entry = self.install(result.token, override="  " + self.REASON + "  ")
+        self.assertTrue((self.project / ".claude/skills/clean/SKILL.md").exists())
+        self.assertEqual(entry["verdict"], "BLOCK")
+        self.assertEqual(entry["override"], {"reason": self.REASON, "user": "owner", "at": "2026-12-12T10:00:00Z",
+                                             "rules": ["skillspector.AS1", "skillspector.E2"]})
+        self.assertEqual(load_lock(self.project / "skill-gate.lock.json")["skills"]["clean"], entry)
+        ledger = (self.project / "skills-ledger.md").read_text(encoding="utf-8")
+        self.assertIn(f"| install | clean | github.com/owner/repo@{SHA} | BLOCK | by owner | override: {self.REASON}\n",
+                      ledger)
+
+    def test_normal_install_has_no_override_key(self):
+        self.publish("clean")
+        result = check("owner/repo", "clean", self.runtime())
+        self.assertNotIn("override", self.install(result.token))
+
+    def test_not_overridable_blocks_are_refused(self):
+        cases = {
+            "critical scanner issue": [skillspector_issue("YR1", "CRITICAL")],
+            "critical next to high": [skillspector_issue("E2", "HIGH"), skillspector_issue("AST8", "CRITICAL")],
+        }
+        for label, issues in cases.items():
+            with self.subTest(case=label):
+                result = self.blocked(*issues)
+                with self.assertRaises(InstallRefused) as caught:
+                    self.install(result.token, override=self.REASON)
+                self.assertIn("override is not possible", str(caught.exception))
+                self.assertIn("not overridable", str(caught.exception))
+                self.nothing_installed()
+
+    def test_scanner_error_and_structure_are_not_overridable(self):
+        self.publish("clean")
+        self.scanner.report = {"broken": True}
+        result = check("owner/repo", "clean", self.runtime())
+        with self.assertRaises(InstallRefused) as caught:
+            self.install(result.token, override=self.REASON)
+        self.assertIn("scanner.error", str(caught.exception))
+        source = self.tmp / "published" / "clean"
+        (source / "blob.bin").write_bytes(b"\x7fELF\x00\x00")
+        self.archives[SHA] = repo_tarball({"skills/clean": source})
+        self.scanner.report = skillspector_report([skillspector_issue("E2", "HIGH")])
+        result = check("owner/repo", "clean", self.runtime())
+        with self.assertRaises(InstallRefused) as caught:
+            self.install(result.token, override=self.REASON)
+        self.assertIn("structure.binary", str(caught.exception))
+        self.nothing_installed()
+
+    def test_override_only_applies_to_block(self):
+        self.publish("clean")
+        result = check("owner/repo", "clean", self.runtime())
+        with self.assertRaises(InstallRefused) as caught:
+            self.install(result.token, override=self.REASON)
+        self.assertIn("nothing to override", str(caught.exception))
+        self.scanner.report = skillspector_report([skillspector_issue("LP3", "MEDIUM")])
+        result = check("owner/repo", "clean", self.runtime())
+        with self.assertRaises(InstallRefused):
+            self.install(result.token, override=self.REASON, accept_review=True)
+        self.nothing_installed()
+
+    def test_bad_reason_is_refused_before_anything_runs(self):
+        result = self.blocked(skillspector_issue("E2", "HIGH"))
+        downloads = len(self.downloads)
+        for reason in ("", "short", "a | b is a reason", "x" * 301, "line\nbreak in reason", "a $HOME b reason"):
+            with self.subTest(reason=reason):
+                with self.assertRaises(GateError) as caught:
+                    self.install(result.token, override=reason)
+                self.assertNotIsInstance(caught.exception, InstallRefused)
+                self.assertTrue(str(caught.exception).startswith("override reason"), str(caught.exception))
+        self.assertEqual(len(self.downloads), downloads, "the reason is checked before check() runs")
+        self.nothing_installed()
+
+    def test_override_is_bound_to_the_checked_content(self):
+        # The token binds name, SHA and tree hash; the override is per install and never stored for reuse.
+        result = self.blocked(skillspector_issue("E2", "HIGH"))
+        moved = materialize("clean", self.tmp / "moved", "clean")
+        (moved / "extra.md").write_text("new upstream content\n", encoding="utf-8")
+        self.archives[SHA2] = repo_tarball({"skills/clean": moved})
+        rt = replace(self.runtime(), ls_remote=lambda url: ls_remote_output(SHA2))
+        with self.assertRaises(InstallRefused) as caught:
+            install("owner/repo", "clean", "project", result.token, rt, self.project, override=self.REASON)
+        self.assertIn("token does not match", str(caught.exception))
+        self.nothing_installed()
+        # A second install of the same SHA needs the override again: nothing was remembered.
+        self.install(result.token, override=self.REASON)
+        with self.assertRaises(InstallRefused):
+            self.install(result.token)
+
+
+class CollapseTest(GateTestCase):
+    """G4d task 6: one finding per (rule, file, severity, category, source); verdicts never change."""
+
+    def test_collapse_keeps_the_first_line_and_counts_the_rest(self):
+        from skill_gate.gate import collapse_findings
+        from skill_gate.model import Finding
+        a = [Finding("rule.network_script", "MEDIUM", "network", f"line {n}", file="s.cjs", line=n) for n in (3, 5, 9)]
+        b = Finding("rule.network_script", "MEDIUM", "network", "other file", file="t.sh", line=1)
+        c = Finding("rule.network_script", "HIGH", "network", "stronger", file="s.cjs", line=7)
+        d = [Finding("scanner.partial", "MEDIUM", "scanner_partial", "p") for _ in range(2)]
+        out = collapse_findings([a[0], b, a[1], c, a[2], *d])
+        self.assertEqual([(f.rule, f.file, f.line, f.severity, f.message) for f in out], [
+            ("rule.network_script", "s.cjs", 3, "MEDIUM", "line 3 (+2 more in this file)"),
+            ("rule.network_script", "t.sh", 1, "MEDIUM", "other file"),
+            ("rule.network_script", "s.cjs", 7, "HIGH", "stronger"),
+            ("scanner.partial", None, None, "MEDIUM", "p (+1 more)"),
+        ])
+        self.assertEqual(collapse_findings([]), [])
+        self.assertEqual(collapse_findings([b]), [b])
+
+    def test_source_is_part_of_the_key(self):
+        from skill_gate.gate import collapse_findings
+        from skill_gate.model import Finding
+        ours = Finding("x.rule", "LOW", "other", "m", file="f")
+        theirs = Finding("x.rule", "LOW", "other", "m", file="f", source="skillspector")
+        self.assertEqual(len(collapse_findings([ours, theirs])), 2)
+
+    def test_collapse_never_changes_a_verdict(self):
+        import random
+        from skill_gate.gate import collapse_findings
+        from skill_gate.model import CATEGORIES, SEVERITIES, Finding
+        from skill_gate.policy import evaluate, override_blockers
+        policy = default_policy()
+        rng = random.Random(4)
+        for _ in range(300):
+            findings = [Finding(rng.choice(["rule.a", "skillspector.E2", "skillspector.TM1", "scanner.error", "structure.binary"]),
+                                rng.choice(SEVERITIES), rng.choice(CATEGORIES), "m", file=rng.choice(["a", "b", None]),
+                                line=rng.choice([1, 2, None]), source=rng.choice(["skill-gate", "skillspector"]))
+                        for _ in range(rng.randint(0, 8))]
+            collapsed = collapse_findings(findings)
+            self.assertEqual(evaluate(collapsed, policy).verdict, evaluate(findings, policy).verdict)
+            self.assertEqual(bool(override_blockers(collapsed, policy)), bool(override_blockers(findings, policy)))
+            key = lambda f: (f.rule, f.file, f.severity, f.category, f.source)
+            self.assertEqual({key(f) for f in collapsed}, {key(f) for f in findings})
+
+    def test_check_collapses_repeated_scanner_findings(self):
+        self.publish("clean")
+        self.scanner.report = skillspector_report([skillspector_issue("RP1", "MEDIUM", line=n) for n in range(1, 13)])
+        result = check("owner/repo", "clean", self.runtime())
+        rp1 = [f for f in result.findings if f.rule == "skillspector.RP1"]
+        self.assertEqual(len(rp1), 1)
+        self.assertEqual((rp1[0].line, rp1[0].message), (1, "explained (+11 more in this file)"))
+        self.assertEqual(result.verdict.verdict, "REVIEW")
+
+    def test_check_result_carries_override_state(self):
+        self.publish("clean")
+        self.scanner.report = skillspector_report([skillspector_issue("E2", "HIGH")])
+        result = check("owner/repo", "clean", self.runtime())
+        self.assertEqual((result.verdict.verdict, result.override_blockers, result.overridable), ("BLOCK", (), True))
+        data = result.to_dict()
+        self.assertEqual((data["token"], data["overridable"], data["override_blockers"]), (result.token, True, []))
+        self.scanner.report = skillspector_report([skillspector_issue("YR1", "CRITICAL")])
+        result = check("owner/repo", "clean", self.runtime())
+        self.assertFalse(result.overridable)
+        self.assertEqual(len(result.override_blockers), 1)
+        self.assertTrue(result.token.startswith("sg1-"), "the gate keeps the token; only the output hides it")
+        data = result.to_dict()
+        self.assertEqual((data["token"], data["overridable"]), (None, False))
+        self.assertEqual(data["override_blockers"], list(result.override_blockers))
+        self.scanner.report = skillspector_report([])
+        result = check("owner/repo", "clean", self.runtime())
+        self.assertEqual((result.verdict.verdict, result.override_blockers, result.overridable), ("PASS", (), False))
+        self.assertEqual((result.to_dict()["token"], result.to_dict()["override_blockers"]), (result.token, []))
 
 
 class UninstallAuditTest(GateTestCase):

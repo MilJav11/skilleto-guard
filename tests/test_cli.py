@@ -7,7 +7,7 @@ from pathlib import Path
 
 from skill_gate import cli, realio
 from skill_gate.model import PolicyError, SourceError
-from tests.helpers import REPO, SHA
+from tests.helpers import REPO, SHA, materialize, repo_tarball
 from tests.test_gate import GateTestCase
 
 
@@ -26,7 +26,11 @@ class CliTest(GateTestCase):
                 self.assertEqual(got, code)
                 self.assertEqual(data["sha"], SHA)
                 self.assertIn(data["verdict"], err)
-                self.assertIn(data["token"], err)
+                if fixture == "injection":  # G4d task 6: a BLOCK that cannot be overridden prints no token
+                    self.assertEqual((data["token"], data["overridable"]), (None, False))
+                    self.assertNotIn("token:", err)
+                else:
+                    self.assertIn(data["token"], err)
 
     def test_install_flow(self):
         self.publish("clean")
@@ -45,6 +49,155 @@ class CliTest(GateTestCase):
         code, _, _ = self.run_cli("uninstall", "clean", "--scope", "project", "--project", str(self.project))
         self.assertEqual(code, 0)
         self.assertFalse((self.project / ".claude/skills/clean").exists())
+
+    def test_repository_too_large_exits_30(self):
+        # G4d R2: the whole-archive cap is a source error (exit 30), not a BLOCK verdict.
+        from unittest import mock
+        from skill_gate import source
+        self.publish("clean")
+        with mock.patch.object(source, "_MAX_ARCHIVE_MEMBERS", 1):
+            code, data, err = self.run_cli("check", "owner/repo", "--skill", "clean")
+        self.assertEqual((code, data), (30, None))
+        self.assertIn("more than skill-gate reads (1); pick a smaller source", err)
+
+    def test_path_option_on_check_and_install(self):
+        # G4d R2: --path selects the folder; the printed install hint carries it.
+        first = materialize("clean", self.tmp / "first", "clean")
+        second = materialize("clean", self.tmp / "second", "clean")
+        self.archives[SHA] = repo_tarball({"skills/clean": first, "plugins/x/skills/clean": second})
+        code, data, err = self.run_cli("check", "owner/repo", "--skill", "clean")
+        self.assertEqual((code, data), (30, None))
+        self.assertIn("skills/clean", err)
+        self.assertIn("--path", err)
+        code, data, err = self.run_cli("check", "owner/repo", "--skill", "clean", "--path", "plugins/x/skills/clean")
+        self.assertEqual((code, data["skill_path"]), (0, "plugins/x/skills/clean"))
+        self.assertIn(f"skill-gate install owner/repo --skill clean --path plugins/x/skills/clean --scope project "
+                      f"--token {data['token']}", err)
+        code, record, _ = self.run_cli("install", "owner/repo", "--skill", "clean", "--path", "plugins/x/skills/clean",
+                                       "--scope", "project", "--token", data["token"], "--project", str(self.project))
+        self.assertEqual((code, record["skill_path"]), (0, "plugins/x/skills/clean"))
+        code, _, err = self.run_cli("check", "owner/repo", "--skill", "clean", "--path", "../clean")
+        self.assertEqual(code, 30)
+        self.assertIn("invalid --path", err)
+
+    def test_hint_without_path_has_no_path_option(self):
+        self.publish("clean")
+        code, data, err = self.run_cli("check", "owner/repo", "--skill", "clean")
+        self.assertEqual(code, 0)
+        self.assertIn(f"skill-gate install owner/repo --skill clean --scope project --token {data['token']}", err)
+        self.assertNotIn("--path", err)
+
+    def test_override_flag(self):
+        # G4d R5: --override on install; exit 0 when allowed, 20 when refused, 30 for a bad reason.
+        from tests.helpers import skillspector_issue, skillspector_report
+        self.publish("clean")
+        self.scanner.report = skillspector_report([skillspector_issue("E2", "HIGH")])
+        _, data, _ = self.run_cli("check", "owner/repo", "--skill", "clean")
+        base = ["install", "owner/repo", "--skill", "clean", "--scope", "project", "--token", data["token"],
+                "--project", str(self.project)]
+        self.assertEqual(self.run_cli(*base)[0], 20)
+        code, _, err = self.run_cli(*base, "--override", "short")
+        self.assertEqual(code, 30)
+        self.assertIn("override reason", err)
+        code, record, err = self.run_cli(*base, "--override", "docs example, reviewed by the owner")
+        self.assertEqual((code, record["verdict"], record["override"]["reason"]),
+                         (0, "BLOCK", "docs example, reviewed by the owner"))
+        self.assertIn("installed clean (BLOCK, owner override) into", err)
+
+    def test_override_not_possible_exits_20(self):
+        from tests.helpers import skillspector_issue, skillspector_report
+        self.publish("clean")
+        self.scanner.report = skillspector_report([skillspector_issue("YR1", "CRITICAL")])
+        _, data, _ = self.run_cli("check", "owner/repo", "--skill", "clean")
+        self.assertIsNone(data["token"])  # task 6: no token is printed for this BLOCK; use the gate's own token
+        from skill_gate.gate import check
+        token = check("owner/repo", "clean", self.runtime()).token
+        code, _, err = self.run_cli("install", "owner/repo", "--skill", "clean", "--scope", "project", "--token",
+                                    token, "--project", str(self.project), "--override", "reviewed, please install")
+        self.assertEqual(code, 20)
+        self.assertIn("not overridable", err)
+        self.assertIn("skillspector.YR1", err)
+
+    def test_install_flags_cannot_be_abbreviated(self):
+        # The hook shows `--override` to the owner; argparse must not accept `--overr` as the same flag.
+        for flag in ("--overr", "--o", "--accept", "--tok"):
+            with self.subTest(flag=flag):
+                with self.assertRaises(SystemExit):
+                    self.run_cli("install", "owner/repo", "--skill", "clean", "--scope", "project", "--token", "t",
+                                 flag, "value long enough")
+
+    def test_summary_lists_every_category_most_severe_first(self):
+        from tests.helpers import skillspector_issue, skillspector_report
+        self.publish("clean")
+        self.scanner.report = skillspector_report([
+            skillspector_issue("RP1", "MEDIUM", file="a.md", line=2, explanation="unpinned npx"),
+            skillspector_issue("RP1", "MEDIUM", file="a.md", line=4, explanation="unpinned npx"),
+            skillspector_issue("LP3", "MEDIUM", file="b.sh", line=1, explanation="broad permission"),
+            skillspector_issue("TM1", "HIGH", file="c.py", line=9, explanation="shell=True"),
+            skillspector_issue("AR2", "HIGH", file="SKILL.md", line=69, explanation="x" * 300),
+            skillspector_issue("OH1", "LOW", file="d.md", line=3, explanation="example"),
+        ])
+        code, data, err = self.run_cli("check", "owner/repo", "--skill", "clean")
+        self.assertEqual(code, 10)
+        lines = err.splitlines()
+        summary = [l for l in lines if l.split(":")[0] in data["groups"]]
+        self.assertEqual(summary, [
+            "anti_refusal: 1 finding; top: skillspector.AR2 (HIGH) at SKILL.md:69: " + "x" * 160,
+            "privilege: 2 findings; top: skillspector.TM1 (HIGH) at c.py:9: shell=True",
+            "scanner_unmapped: 1 finding; top: skillspector.RP1 (MEDIUM) at a.md:2: unpinned npx (+1 more in this file)",
+            "output_handling: 1 finding; top: skillspector.OH1 (LOW) at d.md:3: example",
+        ])
+
+    def test_block_overridable_prints_token_and_override_hint(self):
+        from tests.helpers import skillspector_issue, skillspector_report
+        self.publish("clean")
+        self.scanner.report = skillspector_report([skillspector_issue("E2", "HIGH")])
+        code, data, err = self.run_cli("check", "owner/repo", "--skill", "clean")
+        self.assertEqual((code, data["overridable"], data["override_blockers"]), (20, True, []))
+        lines = err.splitlines()
+        self.assertIn(f"token: {data['token']}", lines)
+        self.assertEqual(lines[-3:], [
+            "installation is refused: BLOCK",
+            "owner override possible: every blocking finding is a scanner issue (HIGH or lower); read them, then run:",
+            f'skill-gate install owner/repo --skill clean --scope project --token {data["token"]} --override "<reason>"',
+        ])
+
+    def test_block_not_overridable_lists_the_reasons_and_no_token(self):
+        from tests.helpers import skillspector_issue, skillspector_report
+        self.publish("clean")
+        self.scanner.report = skillspector_report([skillspector_issue("YR1", "CRITICAL")] +
+                                                  [skillspector_issue("AST8", "CRITICAL", line=n) for n in range(2, 8)] +
+                                                  [skillspector_issue(f"YR{n}", "CRITICAL") for n in (2, 3, 4)])
+        code, data, err = self.run_cli("check", "owner/repo", "--skill", "clean")
+        self.assertEqual((code, data["token"], data["overridable"]), (20, None, False))
+        self.assertEqual(len(data["override_blockers"]), 5)
+        self.assertNotIn("token:", err)
+        self.assertNotIn("skill-gate install", err)
+        lines = err.splitlines()
+        start = lines.index("installation is refused: BLOCK")
+        self.assertEqual(lines[start + 1], "no override possible (5 findings cannot be overridden):")
+        self.assertTrue(all(l.startswith("  not overridable: skillspector.") for l in lines[start + 2:start + 7]), lines)
+        self.assertEqual(len(lines), start + 7)
+
+    def test_block_not_overridable_shows_at_most_five_reasons(self):
+        from tests.helpers import skillspector_issue, skillspector_report
+        self.publish("clean")
+        self.scanner.report = skillspector_report([skillspector_issue(f"YR{n}", "CRITICAL", file=f"f{n}.md") for n in (1, 2, 3, 4)] +
+                                                  [skillspector_issue("AST8", "CRITICAL", file=f"g{n}.py") for n in range(3)])
+        code, data, err = self.run_cli("check", "owner/repo", "--skill", "clean")
+        lines = err.splitlines()
+        start = lines.index("installation is refused: BLOCK")
+        self.assertEqual(lines[start + 1], "no override possible (7 findings cannot be overridden):")
+        self.assertEqual(lines[start + 7:], ["  +2 more"])
+
+    def test_block_override_hint_carries_the_path(self):
+        from tests.helpers import skillspector_issue, skillspector_report
+        first = materialize("clean", self.tmp / "first", "clean")
+        self.archives[SHA] = repo_tarball({"plugins/x/skills/clean": first})
+        self.scanner.report = skillspector_report([skillspector_issue("E2", "HIGH")])
+        code, data, err = self.run_cli("check", "owner/repo", "--skill", "clean", "--path", "plugins/x/skills/clean")
+        self.assertEqual(err.splitlines()[-1], f"skill-gate install owner/repo --skill clean --path plugins/x/skills/clean "
+                                               f'--scope project --token {data["token"]} --override "<reason>"')
 
     def test_review_needs_flag(self):
         self.publish("frontmatter-hooks")

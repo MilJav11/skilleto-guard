@@ -81,3 +81,43 @@ Floor column: whether the recommendation lowers a floor of `policy.py` (owner de
 - Online behaviour: production `check` runs with network. No skill here triggered dependency inspection, so an online scan of a
   skill with a dependency manifest (SC4, OSV) is still untested.
 - 10 skills is a small sample; skills from smaller authors were not tested, so false negatives were not measured here at all.
+
+## Re-run after G4d (2026-12-12)
+
+Code: HEAD `2acb264` + uncommitted G4d tasks 1-6 (mapping R3/R4 + AST/AE7, R1 partial allowlist, R6 name mismatch, R2 member
+caps and `--path`, R5 override, collapsed output). Policy `policy/default.json` unchanged; no floor in `policy.py` changed.
+Method: no new fetches. The phase-1 archives in `~/tools/skill-gate-calibration/2026-12-12/dl/`, a fresh `XDG_CACHE_HOME`,
+everything inside `unshare -rn` (no network). Harness and outputs: `~/tools/skill-gate-calibration/2026-12-12-g4d/`
+(`scripts/run.sh`, `scripts/check.py` = the 2026-12-12 harness plus an optional `--path` argument; `out/`; `cache/`).
+
+| Skill | Before (G4 c) | After G4d | Overridable | What decides now (rule, file:line) |
+|---|---|---|---|---|
+| frontend-design | BLOCK | **REVIEW** | - | AR2 HIGH -> `anti_refusal` (R4), SKILL.md:69 |
+| skill-creator | BLOCK | BLOCK | **yes** | partial scan allowlisted (13x reference_missing, 2x static_parse_limit) -> `scanner.partial` MEDIUM; blockers: AE1 HIGH SKILL.md:364, E2 HIGH scripts/improve_description.py:33 and scripts/run_eval.py:83, AS1 HIGH scripts/run_eval.py:23 |
+| webapp-testing | BLOCK | **REVIEW** | - | TM1 HIGH -> `privilege` (R3), scripts/with_server.py:69; AST4 -> `privilege` |
+| brainstorming | BLOCK | **REVIEW** | - | partial allowlisted (scripts/server.cjs static_parse_limit); TM1 HIGH -> `privilege`, scripts/stop-server.sh:22; 19 network lines collapsed into 1 finding |
+| systematic-debugging | BLOCK | BLOCK | **yes** | partial allowlisted (2x static_parse_limit); blockers: PE3 HIGH SKILL.md:98 (+1), AE1 HIGH SKILL.md:283, E4 HIGH defense-in-depth.md:77 |
+| writing-skills | BLOCK | BLOCK | **no** | `scanner.error`: partial reasons include `obfuscated_instruction_text` (references/testing-skills-with-subagents.md), not on the allowlist (R1 keeps it an error) |
+| caveman (no `--path`) | BLOCK (not checkable) | exit 30 (no verdict) | - | 2245 members now fine (R2); `ambiguous skill in archive: 2 folders named 'caveman': plugins/caveman/skills/caveman, skills/caveman; pick one with --path <folder>` |
+| caveman `--path skills/caveman` | - | **PASS** | - | no findings |
+| caveman `--path plugins/caveman/skills/caveman` | - | **PASS** | - | no findings |
+| find-skills | REVIEW | REVIEW | - | RP1 MEDIUM x12 -> 1 collapsed finding |
+| grill-me | PASS | PASS | - | none |
+| react-best-practices | BLOCK | BLOCK | **yes** | `structure.name_mismatch` now MEDIUM (R6); OH1 HIGH -> `output_handling` (R4); only blocker: AE1 HIGH SKILL.md:149 |
+
+**Before: 1 PASS, 1 REVIEW, 8 BLOCK (caveman counted as BLOCK). After: 1 PASS (+2 caveman paths), 4 REVIEW, 4 BLOCK, of
+which 3 overridable and 1 not.** Scan times 3 to 28 s (the machine was busier than in phase 2; same scanner).
+
+Observations (no rule changed because of them):
+
+1. **AE1 HIGH ("Referenced artifact was not completely inspected", category `obfuscation`)** fires in every scan that is
+   partial for an allowlisted reason (skill-creator, systematic-debugging, react-best-practices). It restates the partial
+   status that `scanner.partial` already reports, and it is the only blocker of react-best-practices. It blocks through the
+   `obfuscation` HIGH floor. Options for the owner: (a) keep it (default; the override works), (b) treat AE1 like
+   `scanner.partial` when the scan is partial only for allowlisted reasons. (b) lowers a floor for one rule id; my
+   recommendation is (a) until more skills are measured.
+2. **writing-skills** stays a non-overridable BLOCK: SkillSpector marks a file `obfuscated_instruction_text`. In G4 c I found
+   only emoji (U+2705, U+274C) and U+2260 there; what exactly triggers the heuristic is still unverified. This goes to the
+   owner as an open question, never into a rule change.
+3. The three overridable BLOCKs are what R5 was made for: env copying (E2) and `.claude/` access (AS1) in skill-creator's own
+   eval scripts, credential-path and context examples in systematic-debugging's prose.

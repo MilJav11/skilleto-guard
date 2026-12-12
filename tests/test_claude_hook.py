@@ -48,6 +48,21 @@ class SkillGateInvocationTest(HookTestCase):
             "  skill-gate uninstall foo --scope user  ",
         ], "ask")
 
+    def test_path_option_keeps_the_command_plain(self):
+        # G4d R2: --path needs no hook change; install with it still asks, check with it is a read.
+        self.check_all([
+            "skill-gate install owner/repo --skill caveman --path skills/caveman --scope project --token sg1-0123",
+            "skill-gate install JuliusBrussee/caveman@c5fea1e0b4f1a619f1c92f0ca5faa78d746bff97 --skill caveman "
+            "--path plugins/caveman/skills/caveman --scope user --token sg1-0123 --accept-review",
+        ], "ask")
+        self.check_all([
+            "skill-gate check owner/repo --skill caveman --path skills/caveman",
+            "skill-gate check owner/repo --skill x --path .claude/skills/x",
+        ], None)
+        self.check_all([
+            "skill-gate check owner/repo --skill x --path .claude/skills/x > .claude/skills/x/SKILL.md",
+        ], "deny")
+
     def test_other_forms_are_denied(self):
         self.check_all([
             "/home/u/.local/share/skill-gate/bin/skill-gate install a/b --skill x --scope project --token t",
@@ -79,6 +94,67 @@ class SkillGateInvocationTest(HookTestCase):
         # Wrappers hide the subcommand in one quoted token, so any text mention is treated as an invocation.
         self.check_all(['git commit -m "document skill-gate install"', "bash -lc 'skill-gate uninstall x --scope user'"], "deny")
         self.check_all(["skill-gate check owner/install-tools --skill x"], None)
+
+
+class OverrideHookTest(HookTestCase):
+    """G4d R5: `skill-gate install ... --override "<reason>"` stays a plain command (ask) only if the reason has no
+    shell metacharacters; anything the shell could expand or split is denied (fail closed). Written by Claude."""
+
+    BASE = "skill-gate install owner/repo --skill foo --scope project --token sg1-0123"
+
+    def test_plain_reasons_ask_the_owner(self):
+        commands = [
+            f'{self.BASE} --override "docs example, reviewed by the owner"',
+            f"{self.BASE} --override 'E2 copies env for claude -p: reviewed'",
+            f'{self.BASE} --override="docs example, reviewed by the owner"',
+            f"{self.BASE} --override docs-example-reviewed",
+            f'skill-gate install owner/repo --skill caveman --path skills/caveman --scope user --token sg1-0 --override "ok: prose example"',
+            f'{self.BASE} --override "príklad v dokumentácii, \'quoted\' ok"',
+        ]
+        for command in commands:
+            with self.subTest(command=command):
+                out = pre_tool_use({"tool_name": "Bash", "tool_input": {"command": command}}, self.ctx)
+                spec = out["hookSpecificOutput"]
+                self.assertEqual(spec["permissionDecision"], "ask")
+                self.assertIn("--override", spec["permissionDecisionReason"])
+                self.assertIn("BLOCK", spec["permissionDecisionReason"])
+
+    def test_install_without_override_keeps_its_message(self):
+        out = pre_tool_use({"tool_name": "Bash", "tool_input": {"command": self.BASE}}, self.ctx)
+        self.assertNotIn("--override", out["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_shell_characters_in_the_reason_are_denied(self):
+        reasons = ['"a; rm -rf x is fine"', '"a | tee x is fine"', '"a && b is fine here"', '"x > file is fine here"',
+                   '"x < file is fine here"', '"(subshell) reason here"', '"$HOME is fine here"', "'$HOME literal here'",
+                   '"${HOME} is fine here"', '"back\\slash reason here"', '"line one\nline two here"',
+                   '"bell \x07 reason here"', '"a & background reason"']
+        for reason in reasons:
+            command = f"{self.BASE} --override {reason}".replace("\\x07", "\x07")
+            with self.subTest(command=command):
+                self.assertEqual(self.bash(command), "deny")
+        self.assertEqual(self.bash(self.BASE + ' --override "a\nb is a reason here"'.replace("\\n", "\n")), "deny")
+        self.assertEqual(self.bash(self.BASE + ' --override "a $(id) b reason"'), "deny")
+        self.assertEqual(self.bash(self.BASE + ' --override "a `id` b reason"'), "deny")
+        self.assertEqual(self.bash(self.BASE + ' --override="a;b is a reason"'), "deny")
+
+    def test_odd_override_forms_are_denied(self):
+        self.check_all([
+            f"{self.BASE} --override",
+            f'{self.BASE} --override "first reason ok" --override "second reason ok"',
+            f'{self.BASE} --override="first reason ok" --override "second reason ok"',
+            f'{self.BASE} --overr "abbreviated reason"',
+            f'{self.BASE} --o "abbreviated reason"',
+            f'{self.BASE} --overrid="abbreviated reason"',
+            # argparse also takes the flag right after the subcommand
+            'skill-gate install --override "a; b reason here" owner/repo --skill foo --scope project --token sg1-0',
+            'skill-gate install --overr "plain reason here" owner/repo --skill foo --scope project --token sg1-0',
+        ], "deny")
+        self.check_all(['skill-gate install --override "plain reason here" owner/repo --skill foo --scope project --token sg1-0'],
+                       "ask")
+
+    def test_other_flags_are_not_mistaken_for_override(self):
+        self.check_all([f"{self.BASE} --accept-review", f"{self.BASE} --project .", "skill-gate uninstall foo --scope user"],
+                       "ask")
 
 
 class SkillsCliTest(HookTestCase):

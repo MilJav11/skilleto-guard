@@ -350,6 +350,142 @@ class PartialScanTest(ScannerTestCase):
                 self.assertEqual(len(findings), 3)
 
 
+class PartialAllowedTest(ScannerTestCase):
+    """G4d R1 (owner decision): a scan that is partial ONLY for allowlisted reasons is REVIEW, not a scanner error.
+
+    Allowed: every raw ledger_exceptions entry is a dict with reason_code in {static_parse_limit, reference_missing},
+    outcome "partial" and fatal false, and there is at least one entry. Then: one `scanner.partial` finding (MEDIUM,
+    scanner_partial) plus the scanner's issues at full severity. Anything else keeps the error branch (scanner.error +
+    issues capped at LOW). The decision is made on the raw list, never on the deduplicated reason strings."""
+
+    @staticmethod
+    def entry(path, code, outcome="partial", fatal=False, **extra):
+        return {"outcome": outcome, "phase": "static", "reason_code": code, "message": "m", "path": path,
+                "start_line": None, "end_line": None, "fatal": fatal, **extra}
+
+    def partial(self, base, ledger):
+        report = copy.deepcopy(real_report(base))
+        report["analysis_completeness"].update(is_complete=False, status="partial", ledger_exceptions=ledger)
+        return report
+
+    def allowed_ledger(self):
+        return [self.entry("scripts/server.cjs", "static_parse_limit"), self.entry("SKILL.md", "reference_missing"),
+                self.entry("SKILL.md", "reference_missing")]
+
+    def test_allowed_partial_counts_issues_at_full_severity(self):
+        findings = self.run_with(FakeScanner(self.partial("injection", self.allowed_ledger()), exit_code=1)).findings
+        first, rest = findings[0], findings[1:]
+        self.assertEqual((first.rule, first.severity, first.category, first.source, first.file, first.line),
+                         ("scanner.partial", "MEDIUM", "scanner_partial", "skillspector", None, None))
+        self.assertEqual(first.message, "partial scan: some files were not fully inspected; partial: "
+                                        "scripts/server.cjs: static_parse_limit, SKILL.md: reference_missing")
+        self.assertEqual([(f.rule, f.severity, f.category) for f in rest], REAL_EXPECTED["injection"])
+        self.assertNotIn("scanner.error", [f.rule for f in findings])
+        self.assertFalse(any(f.message.startswith("partial scan, not counted") for f in rest))
+        # The HIGH issues decide (BLOCK), not the partial status.
+        verdict = evaluate(findings, default_policy())
+        self.assertEqual(verdict.verdict, "BLOCK")
+        self.assertNotIn("scanner.partial", " ".join(r for r in verdict.reasons if r.startswith("BLOCK")))
+
+    def test_allowed_partial_without_issues_is_review_never_pass(self):
+        findings = self.run_with(FakeScanner(self.partial("clean", self.allowed_ledger()))).findings
+        self.assertEqual([(f.rule, f.severity, f.category) for f in findings], [("scanner.partial", "MEDIUM", "scanner_partial")])
+        self.assertEqual(evaluate(findings, default_policy()).verdict, "REVIEW")
+
+    def test_each_allowed_code_alone(self):
+        for code in ("static_parse_limit", "reference_missing"):
+            with self.subTest(code=code):
+                findings = self.run_with(FakeScanner(self.partial("clean", [self.entry("a.md", code)]))).findings
+                self.assertEqual([f.rule for f in findings], ["scanner.partial"])
+
+    def test_anything_else_keeps_the_error_branch(self):
+        allowed = self.entry("a.js", "static_parse_limit")
+        cases = {
+            "empty ledger": [],
+            "ledger not a list": "junk",
+            "ledger is a dict": {"reason_code": "static_parse_limit"},
+            "other code": [allowed, self.entry("b.bin", "opaque_content")],
+            "only other code": [self.entry("b.md", "obfuscated_instruction_text")],
+            "referenced_uninspected": [self.entry("SKILL.md", "referenced_uninspected")],
+            "non-dict entry": [allowed, "junk"],
+            "None entry": [allowed, None],
+            "code None": [allowed, self.entry("b.md", None)],
+            "code missing": [allowed, {k: v for k, v in self.entry("b.md", "reference_missing").items() if k != "reason_code"}],
+            "code not a string": [allowed, self.entry("b.md", 3)],
+            "code other case": [self.entry("a.js", "Static_Parse_Limit")],
+            "code with space": [self.entry("a.js", "static_parse_limit ")],
+            "outcome failed": [self.entry("a.js", "static_parse_limit", outcome="failed")],
+            "outcome missing": [{k: v for k, v in allowed.items() if k != "outcome"}],
+            "fatal true": [self.entry("a.js", "static_parse_limit", fatal=True)],
+            "fatal missing": [{k: v for k, v in allowed.items() if k != "fatal"}],
+            "fatal string": [self.entry("a.js", "static_parse_limit", fatal="false")],
+            "fatal 0": [self.entry("a.js", "static_parse_limit", fatal=0)],
+            "path missing": [{k: v for k, v in allowed.items() if k != "path"}],
+        }
+        for label, ledger in cases.items():
+            with self.subTest(case=label):
+                findings = self.run_with(FakeScanner(self.partial("injection", ledger), exit_code=1)).findings
+                self.assertEqual((findings[0].rule, findings[0].severity, findings[0].category),
+                                 ("scanner.error", "CRITICAL", "scanner_error"))
+                self.assertNotIn("scanner.partial", [f.rule for f in findings])
+                self.assertEqual({f.severity for f in findings[1:]}, {"LOW"})
+                self.assertEqual(evaluate(findings, default_policy()).verdict, "BLOCK")
+
+    def test_missing_ledger_key_keeps_the_error_branch(self):
+        report = self.partial("clean", [])
+        report["analysis_completeness"].pop("ledger_exceptions")
+        findings = self.run_with(FakeScanner(report)).findings
+        self.assertEqual([f.rule for f in findings], ["scanner.error"])
+
+    def test_real_partial_captures_still_block_as_errors(self):
+        for fixture in ("binary-blob", "symlink-escape"):
+            with self.subTest(fixture=fixture):
+                findings = self.run_with(FakeScanner(real_report(fixture), exit_code=real_exit_code(fixture))).findings
+                self.assertEqual([(f.rule, f.severity, f.category) for f in findings], REAL_EXPECTED[fixture])
+
+    def test_is_complete_must_be_exactly_false(self):
+        for value in (None, 0, "false", "no"):
+            with self.subTest(is_complete=value):
+                report = self.partial("injection", self.allowed_ledger())
+                report["analysis_completeness"]["is_complete"] = value
+                findings = self.run_with(FakeScanner(report, exit_code=1)).findings
+                self.assertEqual([f.rule for f in findings], ["scanner.error"])
+
+    def test_allowed_partial_with_wrong_version_is_unpinned_only(self):
+        report = self.partial("injection", self.allowed_ledger())
+        report["metadata"]["skillspector_version"] = "2.13.8"
+        self.assert_single(self.run_with(FakeScanner(report, exit_code=1)), "scanner.unpinned")
+
+    def test_other_fail_closed_rules_win_over_an_allowed_partial(self):
+        mutations = {
+            "execution_successful": lambda r: r.update(execution_successful=False),
+            "llm_requested": lambda r: r["metadata"].update(llm_requested=True),
+            "suppressed": lambda r: r.update(suppressed_count=1),
+            "bad issue": lambda r: r["issues"].append({"id": "P1"}),
+        }
+        for label, mutate in mutations.items():
+            with self.subTest(case=label):
+                report = self.partial("injection", self.allowed_ledger())
+                mutate(report)
+                self.assert_single(self.run_with(FakeScanner(report, exit_code=1)), "scanner.error")
+
+    def test_partial_message_is_bounded(self):
+        ledger = [self.entry(f"f{n}" + "p" * 300, "reference_missing") for n in range(50)]
+        message = self.run_with(FakeScanner(self.partial("clean", ledger))).findings[0].message
+        self.assertTrue(message.startswith("partial scan: some files were not fully inspected; partial: f0ppp"), message)
+        self.assertLessEqual(len(message), 400)
+        ledger = [self.entry(f"f{n}.md", "reference_missing") for n in range(8)]
+        message = self.run_with(FakeScanner(self.partial("clean", ledger))).findings[0].message
+        self.assertTrue(message.endswith("f4.md: reference_missing, +3 more"), message)
+
+    def test_scanner_partial_is_not_a_floor_category(self):
+        from skill_gate import policy as module
+        from skill_gate.model import CATEGORIES
+        self.assertIn("scanner_partial", CATEGORIES)
+        self.assertNotIn("scanner_partial", module.FLOOR_BLOCK_CATEGORIES | module.FLOOR_BLOCK_HIGH_CATEGORIES)
+        self.assertNotIn("scanner_partial", default_policy()["block"]["categories"])
+
+
 class PinTest(ScannerTestCase):
     def test_wrong_version_output_blocks_before_scanning(self):
         for output in ["SkillSpector v2.13.8\n", "skillspector 9.9.9-fake\n", "", "garbage"]:

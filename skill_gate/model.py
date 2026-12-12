@@ -17,6 +17,8 @@ CATEGORIES = (
     "remote_code_execution",
     "obfuscation",
     "prompt_injection",
+    "anti_refusal",
+    "output_handling",
     "hooks",
     "privilege",
     "filesystem",
@@ -25,6 +27,7 @@ CATEGORIES = (
     "source",
     "scanner_error",
     "scanner_unmapped",
+    "scanner_partial",
     "other",
 )
 

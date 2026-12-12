@@ -9,12 +9,12 @@ from __future__ import annotations
 import hashlib
 import shutil
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
 from .model import Finding, GateError, LockError, UnsafeArchiveError, validate_skill_name
-from .policy import Verdict, evaluate
+from .policy import Verdict, evaluate, override_blockers, validate_override_reason
 from . import scanner_pin
 from .rules import scan_rules
 from .scanners import run_skillspector
@@ -54,6 +54,11 @@ class CheckResult:
     urls: list[str] = field(default_factory=list)
     quarantine: Path = Path()
     scanners: list[dict] = field(default_factory=list)
+    override_blockers: tuple[str, ...] = ()
+
+    @property
+    def overridable(self) -> bool:
+        return self.verdict.verdict == "BLOCK" and not self.override_blockers
 
     def to_dict(self) -> dict:
         return {
@@ -62,7 +67,9 @@ class CheckResult:
             "sha": self.sha,
             "skill_path": self.skill_path,
             "tree_hash": self.tree_hash,
-            "token": self.token,
+            "token": None if self.verdict.verdict == "BLOCK" and not self.overridable else self.token,
+            "overridable": self.overridable,
+            "override_blockers": list(self.override_blockers),
             "verdict": self.verdict.verdict,
             "reasons": list(self.verdict.reasons),
             "groups": self.verdict.to_dict()["groups"],
@@ -109,7 +116,31 @@ def _no_links(rt: Runtime, scope: str, target: Path, project_path: Path, files: 
             raise GateError(f"refusing to use {path}: it is a symlink")
 
 
-def check(source_text: str, name: str, rt: Runtime) -> CheckResult:
+def collapse_findings(findings: list[Finding]) -> list[Finding]:
+    """One finding per (rule, file, severity, category, source); the first occurrence wins (G4d task 6).
+
+    Repeated identical findings are counted into the first one's message, keeping its position and line.
+    """
+    counts: dict[tuple, int] = {}
+    firsts: list[Finding] = []
+    for finding in findings:
+        key = (finding.rule, finding.file, finding.severity, finding.category, finding.source)
+        if key in counts:
+            counts[key] += 1
+        else:
+            counts[key] = 1
+            firsts.append(finding)
+    collapsed = []
+    for finding in firsts:
+        n = counts[(finding.rule, finding.file, finding.severity, finding.category, finding.source)]
+        if n > 1:
+            suffix = f"+{n - 1} more in this file" if finding.file is not None else f"+{n - 1} more"
+            finding = replace(finding, message=f"{finding.message} ({suffix})")
+        collapsed.append(finding)
+    return collapsed
+
+
+def check(source_text: str, name: str, rt: Runtime, path: str | None = None) -> CheckResult:
     validate_skill_name(name)
     src = parse_source(source_text)
     sha = resolve_sha(src, rt.ls_remote)
@@ -129,7 +160,8 @@ def check(source_text: str, name: str, rt: Runtime) -> CheckResult:
     urls: list[str] = []
     scanners: list[dict] = []
     try:
-        skill_path = fetch_skill(src, sha, name, quarantine, rt.download, rt.policy["limits"]["max_download_bytes"])
+        skill_path = fetch_skill(src, sha, name, quarantine, rt.download, rt.policy["limits"]["max_download_bytes"],
+                                 path=path)
     except UnsafeArchiveError as error:
         findings.append(Finding("source.unsafe_archive", "CRITICAL", "structure", str(error)))
     else:
@@ -153,7 +185,9 @@ def check(source_text: str, name: str, rt: Runtime) -> CheckResult:
             findings.extend(result.findings)
             scanners = [result.scanner]
 
+    findings = collapse_findings(findings)
     verdict = evaluate(findings, rt.policy)
+    blockers = override_blockers(findings, rt.policy) if verdict.verdict == "BLOCK" else ()
     token = make_token(name, sha, digest)
     return CheckResult(
         name=name,
@@ -168,17 +202,28 @@ def check(source_text: str, name: str, rt: Runtime) -> CheckResult:
         urls=urls,
         quarantine=quarantine,
         scanners=scanners,
+        override_blockers=blockers,
     )
 
 
-def install(source_text: str, name: str, scope: str, token: str, rt: Runtime, project, accept_review: bool = False) -> dict:
-    result = check(source_text, name, rt)
+def install(source_text: str, name: str, scope: str, token: str, rt: Runtime, project, accept_review: bool = False,
+            path: str | None = None, override: str | None = None) -> dict:
+    reason = validate_override_reason(override) if override is not None else None
+    result = check(source_text, name, rt, path=path)
     if result.token != token:
         raise InstallRefused(f"token does not match the checked content of {name!r}; run check again")
-    if result.verdict.verdict == "BLOCK":
-        raise InstallRefused(f"{name!r} is blocked and cannot be installed")
-    if result.verdict.verdict == "REVIEW" and not accept_review:
-        raise InstallRefused(f"{name!r} needs review; pass --accept-review to install it")
+    if reason is not None:
+        blockers = override_blockers(result.findings, rt.policy)
+        if blockers:
+            detail = "; ".join(blockers[:5])
+            if len(blockers) > 5:
+                detail += f"; +{len(blockers) - 5} more"
+            raise InstallRefused(f"override is not possible for {name!r}: {detail}")
+    else:
+        if result.verdict.verdict == "BLOCK":
+            raise InstallRefused(f"{name!r} is blocked and cannot be installed")
+        if result.verdict.verdict == "REVIEW" and not accept_review:
+            raise InstallRefused(f"{name!r} needs review; pass --accept-review to install it")
 
     project_path = Path(project).resolve()
     target = rt.paths.skill_dir(scope, name, project_path)
@@ -217,6 +262,7 @@ def install(source_text: str, name: str, scope: str, token: str, rt: Runtime, pr
         "name": name,
         "source": result.source,
         "sha": result.sha,
+        "skill_path": result.skill_path,
         "tree_hash": result.tree_hash,
         "scope": scope,
         "path": str(target),
@@ -226,10 +272,17 @@ def install(source_text: str, name: str, scope: str, token: str, rt: Runtime, pr
         "scanners": result.scanners,
         "backup": str(backup) if backup is not None else None,
     }
+    if reason is not None:
+        entry["override"] = {"reason": reason, "user": rt.user, "at": installed_at,
+                             "rules": sorted({f.rule for f in result.verdict.blocking})}
     lock["skills"][name] = entry
     save_lock(lock_path, lock)
+    if reason is not None:
+        note = f"override: {reason}"
+    else:
+        note = "accept-review" if accept_review else ""
     append_ledger(ledger_path, installed_at, "install", name, result.source, result.sha,
-                  result.verdict.verdict, rt.user, note="accept-review" if accept_review else "")
+                  result.verdict.verdict, rt.user, note=note)
     return entry
 
 

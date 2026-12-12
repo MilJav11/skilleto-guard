@@ -17,6 +17,7 @@ import shlex
 from dataclasses import dataclass
 from pathlib import Path
 
+from .policy import OVERRIDE_REASON_FORBIDDEN
 from .state import Paths
 
 SKILL_PARENTS = (".claude", ".agents", ".gemini", ".opencode", ".codex")
@@ -55,6 +56,7 @@ _PROTECTED_TEXT = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (
 _DOT_DIR_RE = re.compile(_DOT_DIR + r"(?![\w-])", re.IGNORECASE)
 _SKILLS_WORD_RE = re.compile(r"(?<![\w.-])(?:skills|settings(?:\.local)?\.json)(?![\w-])", re.IGNORECASE)
 _DYNAMIC = ("$(", "`", "<(", ">(")
+OVERRIDE_FLAG = "--override"
 
 
 @dataclass(frozen=True)
@@ -201,6 +203,41 @@ def _skills_cli_write(argv: list[str]) -> bool:
     return runner and any(_is_skills(argv[i]) and argv[i + 1] in SKILLS_WRITES for i in range(1, len(argv) - 1))
 
 
+def _override_problem(tokens: list[str]) -> tuple[str | None, bool]:
+    """(reason to deny or None, whether --override is used) for a canonical skill-gate command (G4d R5, Claude).
+
+    The shell has already been ruled out as a whole (no operators, no substitution), but a quoted reason can still hold
+    `$VAR`, `;` or `|`: harmless to bash inside quotes, yet not what the owner should approve or the ledger should record.
+    The reason must be ONE `--override <value>` or `--override=<value>`, with no shell characters and nothing
+    non-printable; argparse abbreviations (`--overr`) are denied so the flag is always visible in the prompt.
+    """
+    values: list[str] = []
+    i = 2
+    while i < len(tokens):
+        token = tokens[i]
+        if token == OVERRIDE_FLAG:
+            if i + 1 >= len(tokens):
+                return f"`{OVERRIDE_FLAG}` needs a reason in quotes.", True
+            values.append(tokens[i + 1])
+            i += 2
+            continue
+        if token.startswith(OVERRIDE_FLAG + "="):
+            values.append(token[len(OVERRIDE_FLAG) + 1:])
+        else:
+            flag = token.split("=", 1)[0]
+            if len(flag) >= 3 and OVERRIDE_FLAG.startswith(flag):
+                return f"Write `{OVERRIDE_FLAG}` in full, not `{flag}`.", True
+        i += 1
+    if not values:
+        return None, False
+    if len(values) > 1:
+        return f"Give `{OVERRIDE_FLAG}` only once.", True
+    if any(ch in OVERRIDE_REASON_FORBIDDEN or not ch.isprintable() for ch in values[0]):
+        return (f"The `{OVERRIDE_FLAG}` reason must be plain text: no {' '.join(sorted(OVERRIDE_REASON_FORBIDDEN))}, "
+                "no line breaks or control characters."), True
+    return None, True
+
+
 def _bash(command, ctx: HookContext) -> dict | None:
     if not isinstance(command, str):
         raise ValueError("Bash tool_input.command is not a string")
@@ -217,6 +254,12 @@ def _bash(command, ctx: HookContext) -> dict | None:
             canonical = (tokens is not None and not dynamic and len(tokens) > 1 and tokens[0] == LAUNCHER
                          and tokens[1] in SENSITIVE and not any(_is_op(token) for token in tokens))
             if canonical:
+                problem, override = _override_problem(tokens)
+                if problem:
+                    return _deny(problem)
+                if override:
+                    return _decision("ask", f"skill-gate {tokens[1]} {OVERRIDE_FLAG} installs a skill the gate rated BLOCK: "
+                                            "the owner must approve it; the reason is recorded in the ledger and the lock.")
                 return _decision("ask", f"skill-gate {tokens[1]} changes skills or their enforcement: the owner must approve it.")
             return _deny("Run `skill-gate install|uninstall|enable ...` as one plain command: bare `skill-gate`, no path, "
                          "no wrapper, no `;`, `&&`, `|`, redirect or substitution, so Claude Code asks the owner.")

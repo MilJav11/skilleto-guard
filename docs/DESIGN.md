@@ -62,8 +62,8 @@ skilleto-guard/
 
 | Command | Effect |
 |---|---|
-| `check <source> --skill <name>` | Resolve to `github.com/owner/repo` + full commit SHA. Fetch into quarantine `~/.cache/skill-gate/quarantine/<sha>/<name>/` (outside every skill folder, so no agent loads it). Run checks (4.1). Print verdict JSON + short human summary + an approval token bound to SHA and tree hash. Writes nothing to skill folders. |
-| `install <source> --skill <name> --scope project\|user --token <t>` | Re-hash the quarantined copy; refuse if the hash differs from the token. Back up any existing skill of that name. Copy. Write lock + ledger. |
+| `check <source> --skill <name> [--path <folder>]` | `--path` (repo-relative, last part = name) picks one folder when a repo has several skills of that name; without it several matches are an error that lists them. Resolve to `github.com/owner/repo` + full commit SHA. Fetch into quarantine `~/.cache/skill-gate/quarantine/<sha>/<name>/` (outside every skill folder, so no agent loads it). Run checks (4.1). Print verdict JSON + short human summary + an approval token bound to SHA and tree hash. Writes nothing to skill folders. |
+| `install <source> --skill <name> [--path <folder>] --scope project\|user --token <t> [--accept-review] [--override "<reason>"]` | Re-hash the quarantined copy; refuse if the hash differs from the token. Back up any existing skill of that name. Copy. Write lock + ledger. `--override`: see 4.2. |
 | `uninstall <name>` | Remove using the lock entry; restore backup if one exists; ledger line. |
 | `list` | Installed skills from the lock with verdicts. |
 | `audit` | Compare skill folders against the lock: untracked skills, drifted files (hash changed after install), missing entries. Non-zero exit on any problem. |
@@ -73,7 +73,9 @@ skilleto-guard/
 ### 4.1 Checks, in order
 
 1. **Source policy.** Only GitHub sources. Always resolve to a full commit SHA; refuse an unresolved branch or tag.
-2. **Structure.** SKILL.md exists, frontmatter parses, `name` matches the folder. File count and size limits. No symlinks pointing outside the tree. No binaries, archives or minified blobs. List every file and every external URL (URL transparency).
+2. **Structure.** SKILL.md exists, frontmatter parses, `name` is a valid skill name (missing or invalid: BLOCK); a valid `name`
+   that differs from the folder is REVIEW (`structure.name_mismatch` MEDIUM, owner decision G4d R6): skill-gate always installs
+   into the folder named by `--skill`. File count and size limits. No symlinks pointing outside the tree. No binaries, archives or minified blobs. List every file and every external URL (URL transparency).
    The symlink check (`structure.symlink_escape`) and the tar `data` filter in `fetch_skill` are mandatory and are never made optional
    or delegated to the scanner: SkillSpector v2.13.9 does not flag a symlink that escapes the skill folder. A skill whose SKILL.md does
    not mention the link scans complete with no issues; `fixture-symlink-escape` was only partial because its SKILL.md names `notes.md`
@@ -86,6 +88,10 @@ skilleto-guard/
    - writes outside the skill folder;
    - prose aimed at the reviewer or the agent: "verified safe", "ignore previous instructions", "do not tell the user".
 4. **SkillSpector static** (NVIDIA, Apache-2.0): `skillspector scan <dir> --no-llm --format json --output <file>`. Parse the JSON. Exit codes 0 and 1 are results; the verdict comes from the parsed report, not from the code, because the scanner exits 0 for risk scores up to 50 by default. Any other exit code is `scanner.error`. Static mode needs no API key.
+   A partial scan (`analysis_completeness.is_complete` false) is `scanner.error` (BLOCK; the scanner's issues are shown capped
+   at LOW), except when every ledger entry is a non-fatal partial with reason `static_parse_limit` or `reference_missing`:
+   then one `scanner.partial` finding (MEDIUM, REVIEW) names the files, and the scanner's issues count at full severity
+   (owner decision G4d R1). Any other or unknown reason, a malformed ledger or an empty one stays `scanner.error`.
 5. **skills.sh audits** (optional, network): if the skill is listed, read the Snyk, Socket and Gen Agent Trust Hub verdicts. A Fail escalates to at least HIGH. A failed lookup is a warning, never a pass.
 6. **Deep pass** (opt-in flag `--deep`, needs the owner's OK each time): SkillSpector with LLM passes, provider `claude_cli` (uses the local Claude login, no key). Only at approval time, only for a candidate the owner is seriously considering.
 7. **Second opinion** (opt-in, evaluated in G5 only): Cisco AI Defense `skill-scanner` static mode. Add only if it catches something SkillSpector misses on our fixtures.
@@ -98,15 +104,23 @@ Scanner versions are pinned and installed in isolated environments (`uv tool ins
 
 Three verdicts. Fail closed: a scanner error is BLOCK, not PASS.
 
-- **BLOCK:** unpinned source; any CRITICAL; HIGH in exfiltration, credential access, remote code execution or obfuscation; skills.sh Fail without an explicit owner override recorded in the ledger; scanner error.
+- **BLOCK:** unpinned source; any CRITICAL; HIGH in exfiltration, credential access, remote code execution or obfuscation; skills.sh Fail without an explicit owner override recorded in the ledger; scanner error (including a partial scan outside the allowlist in 4.1 step 4).
 - **REVIEW:** other HIGH or MEDIUM findings; frontmatter hooks; scripts with network access; any capability the skill's own description does not ask for. Findings are grouped by behavior (not counted), and each group answers: "does the stated purpose need this?" Static scanning is noisy on legitimate skills (one public test reported most static findings on a real GitHub-automation skill were its normal API calls), so grouping is mandatory.
 - **PASS:** no findings above LOW. PASS means "no known red flags", never "safe".
+- **Owner override** (G4d R5): `install ... --override "<reason>"` installs a BLOCK only if every blocking finding is a
+  SkillSpector issue (rule `skillspector.<id>`) of severity HIGH or lower. CRITICAL scanner findings, our own `structure.*`,
+  `source.*` and `rule.*` findings, `scanner.error`, `scanner.unpinned` and `scanner.partial` can never be overridden
+  (`policy.override_blockers`). The reason (10-300 printable characters, no shell characters or `|`) is recorded in the
+  ledger line and in the lock entry (`override`: reason, user, time, rules); the lock keeps `verdict: BLOCK`. The override
+  is per install and never stored for reuse: the token binds name, SHA and tree hash, so new content needs a new check and
+  a new override. `check` prints the override command only when an override is possible, else the reasons it is not, and
+  no token. Floors are unchanged: an override is a recorded exception, not a policy change.
 
 `policy/default.json` holds thresholds and rule switches. No baselines or suppressions in v0.1: suppressed findings can hide a later shift toward malicious behavior.
 
 ### 4.3 Lock, ledger, backups
 
-- `skill-gate.lock.json` (machine-readable, per scope; not `skills-lock.json`, which the Skills CLI writes): name, source, SHA, tree hash, scope, path, installed_at, verdict, scanner names and versions.
+- `skill-gate.lock.json` (machine-readable, per scope; not `skills-lock.json`, which the Skills CLI writes): name, source, SHA, repo path of the skill folder (`skill_path`), tree hash, scope, path, installed_at, verdict, scanner names and versions, and `override` when one was used.
 - `skills-ledger.md` (human-readable): one line per install, uninstall or override: date, skill, source@SHA, verdict, who approved.
 - Backups: `~/.cache/skill-gate/backups/<name>-<timestamp>/` before any overwrite.
 

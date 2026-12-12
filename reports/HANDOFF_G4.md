@@ -205,3 +205,61 @@ Note: AST5 HIGH -> BLOCK will hit skills whose scripts call `os.system`; that is
    "Re-run after G4d" section to `reports/G4-calibration.md`. Target: most trusted skills PASS or REVIEW without override;
    every remaining BLOCK explained (rule, file, line) and overridable. A BLOCK that is not overridable on a trusted skill goes to
    the owner, never into a rule change.
+
+## Status after G4d (2026-12-12, not committed; waiting for the owner's OK)
+
+Done, in the order of the task list (Claude = written by Claude, security-critical; M = Mistral via `tool/executor.sh`):
+
+1. Mapping (Claude, `scanner_map.py`, `model.py`): AST1-10 and AE7 added as in the table above (re-checked read-only against
+   `behavioral_ast.py::_RULE_SEVERITIES` and `finalize_inspection_ledger.py:1130` at the pin); TM1-4 and AST4 -> `privilege`;
+   AR1-3 -> new `anti_refusal`; OH1-3 -> new `output_handling` (both in no block list). New category `scanner_partial`.
+   No floor and no `default.json` change.
+2. R1 (`scanners.py`, M run g4d-r1-a, no fix): `PARTIAL_ALLOWED_REASONS`; decided on the RAW ledger (list, >= 1 entry, every
+   entry a dict with an allowlisted `reason_code`, `outcome == "partial"`, `fatal is False`, non-empty `path`). Allowed ->
+   `scanner.partial` MEDIUM + issues at full severity; anything else -> unchanged error branch. Real captures unchanged.
+3. R6 (`structure.py`, M run g4d-r6-a + Claude review fix): `structure.folder_mismatch` CRITICAL (`--skill` != folder),
+   `structure.invalid_name` CRITICAL (missing/invalid), `structure.name_mismatch` MEDIUM (valid, differs). Review fix
+   (8 lines, covered by tests/test_structure.py): the executor wrote `try/except/elif`, a syntax error; replaced by `_valid_name()`.
+4. R2 (`source.py`, `gate.py`, `cli.py`; M runs g4d-r2a-a and g4d-r2b-a, no fix): skill folder cap 2000, whole archive 50000
+   (`SourceError`, exit 30); `--path` on check/install (`validate_repo_path`, validated before any download), ambiguity lists
+   up to 10 candidates; `skill_path` in the lock. Hook needs no change for `--path` (tests added).
+5. R5 override: `policy.py` (Claude): `Verdict.blocking`, `override_blockers`, `validate_override_reason`,
+   `OVERRIDE_MAX_SEVERITY = "HIGH"` (owner answer: CRITICAL never). `claude_hook.py` (Claude): the claim above that the hook
+   already denied shell characters in the reason was FALSE (shlex keeps `;`, `|`, `$VAR` inside a quoted token; 26 new tests
+   failed first). Now: exactly one `--override <v>` / `--override=<v>`, no `$` `` ` `` `\` `;` `&` `|` `<` `>` `(` `)`, no
+   control characters, no argparse abbreviation (`--overr`), else deny; allowed -> `ask` with an override-specific message.
+   Wiring `gate.py`/`cli.py` (M run g4d-r5-a, no fix): reason validated before `check` runs; lock `override` record; ledger
+   `note=override: ...`; `install` parser `allow_abbrev=False`.
+6. Usability (`gate.py`, `cli.py`, M run g4d-6-a, no fix): `collapse_findings` before `evaluate`; stderr summary of all
+   categories with counts; BLOCK prints a token and the exact `--override "<reason>"` command only when overridable, else the
+   reasons (max 5) and no token (JSON `token: null`, new keys `overridable`, `override_blockers`).
+7. Calibration re-run offline: `reports/G4-calibration.md`, section "Re-run after G4d". BLOCK 8 -> 4 (3 overridable, 1 not:
+   writing-skills, `obfuscated_instruction_text`).
+
+DESIGN 4 (command table), 4.1 steps 2 and 4, 4.2 (BLOCK line, owner override), 4.3 (lock fields) updated: owner reviews the text.
+
+Tests: 377 OK, 3 skipped (was 297); with `SKILL_GATE_REAL_SCANNER=1` under `unshare -rn` 3/3 OK.
+Mutation checks: 97 mutations over mapping, R1, R6, R2a/b, override policy, hook, wiring and output; 97 caught (after one
+added test each for: tar member repeated at `--path`, `--override` right after `install`). The first runs used a harness that
+could reuse a stale `.pyc` (same size, same second); all 97 were re-run with bytecode writing off and the cache cleared.
+Executor runs in G4d: 6, all exit 0; 5 passed review without a code fix, 1 needed a Claude fix (R6 syntax error).
+
+Open for the owner (each with a recommended default):
+- AE1 HIGH restates an allowlisted partial scan and is the only blocker of react-best-practices. Default: keep (override works).
+- writing-skills: `obfuscated_instruction_text` cause unverified. Default: stays BLOCK, no rule change.
+- Judgment layer text: SKILL.md says "`BLOCK` is never installable", now only true for the agent. Proposed wording (owner
+  approves): "`BLOCK`: never install, never suggest `--override`; only the owner may decide that, from the `check` output."
+  and mention `--path` in workflow.md's check step. Not edited.
+- `--override` does not require `--accept-review` for REVIEW findings next to the BLOCK. Default: keep (the override is the
+  stronger statement; the owner sees all groups in the check output).
+
+Not verified after G4d:
+- R6: which name Claude Code uses when frontmatter `name` differs from the folder (not checked in the docs); if it is the
+  frontmatter name, a REVIEW-level mismatch can still shadow another installed skill.
+- R5: no real `install --override` has run, and the real Claude Code permission prompt for it was not seen (unit tests and
+  FakeScanner only).
+- Hiding the token for a non-overridable BLOCK is cosmetic (it can be computed from name, SHA and tree hash in the JSON);
+  the control is `override_blockers` inside `install`.
+- Older than G4d: the hook still asks (does not deny) for a bare `$VAR` in other arguments of a sensitive command
+  (`--path`, `--token`). Proposed default: deny `$` anywhere in a sensitive skill-gate command. Not coded.
+- DESIGN: the command table (section 4) and 4.3 lock fields were also edited (not pre-approved: keep or revert).
