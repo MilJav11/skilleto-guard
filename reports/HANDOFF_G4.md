@@ -400,3 +400,70 @@ Not verified:
 - The unicode check covers only what the owner cannot see; the scanner's marker-removal analysis is still not redone.
 - `uninstall` of an adopted skill deletes the owner's folder (same as for installed skills; no backup unless one was made).
 - The adopt hint is not shell-quoted: a path with spaces breaks the printed command.
+
+## G4e closed (2026-12-12): owner answers
+
+Commit `b066a02` "Add hidden-text check, name collision guard and adopt (G4e)". Owner answers to the G4e questions:
+1. DESIGN 4 / 4.1 step 4 / 4.2 / 4.3: adopt, E2 and `skill_name` added with the proposed text (in `b066a02`).
+2. CLAUDE.md: `unicode_check` added to the Claude-only modules, nothing else (in `b066a02`).
+3. Adopt hint quoting: not a one-line change (`import shlex` plus two lines in `cli.py`), so it is task F0 below.
+4. SKILL.md does not mention adopt.
+5. All changes made without pre-approval are kept (executor deny list, G2-enforcement text, workflow.md `--path` sentence,
+   `test_skill_text.py` needle).
+
+## G4f: next tasks (owner, 2026-12-12), in this order
+
+Usual rules: spec and failing tests first; `claude_hook.py`, `policy.py`, `model.py`, `scanner_map.py`, `scanner_pin.py`,
+`unicode_check.py` Claude-only; other modules through `tool/executor.sh`; mutation-check every decision (harness prints bad
+mutations); commit only after the owner's OK; no push.
+
+**F0. Adopt hint quoting** (`cli.py`, Mistral or a Claude review fix of at most 3 lines): `shlex.quote` the path and the
+project in the two `skill-gate adopt ...` hint lines. Test with a project path that contains a space; the printed command
+must parse back (`shlex.split`) to the same argv.
+
+**F1. Uninstall of an adopted skill never deletes the owner's folder** (spec + tests by Claude, `gate.py` by Mistral).
+- For a lock entry whose `source` starts with `local:`: instead of `rmtree`, move the folder to
+  `~/.cache/skill-gate/backups/<name>-<timestamp>/` (same `_contained_dir` / `make_backup` rules as install), then remove
+  the lock entry and append a ledger line `uninstall | <name> | local:<path>@<tree hash> | <verdict> | by <user> |
+  moved to <backup path>`.
+- Fail closed: the backup path must stay inside the backups folder; if the move fails, the lock entry stays and nothing is
+  deleted. A drifted folder (tree hash differs) is moved too, never deleted; the ledger note says it had drifted.
+- Installed (non-`local:`) skills keep today's behaviour (delete, restore an install backup if one exists).
+- Tests: folder ends up in backups with identical content, lock entry gone, ledger note; drifted folder; move failure leaves
+  everything as it was; `local:` entry whose path does not match the expected path is still refused (existing check).
+- Docs: DESIGN 4 `uninstall` row and 4.3 (show the owner the text first).
+
+**F2. `skill-gate try <source> --skill <name> [--path <folder>]`** (spec + tests by Claude, `gate.py`/`cli.py` by Mistral;
+the hook rule by Claude).
+- Runs `check`; installs only a PASS or REVIEW result (REVIEW needs `--accept-review`; BLOCK never, no `--override`) into a
+  new throwaway project `/tmp/skill-try-<random>/.claude/skills/<name>` (created with `tempfile.mkdtemp(prefix=
+  "skill-try-", dir="/tmp")`), with its own project lock and ledger there.
+- Never touches real skill folders: the target must be under the new temp dir; refuse if that dir already contains
+  anything, if any path component is a symlink, or if the user scope would be touched. No change to the user lock.
+- Prints the start command (`cd <dir>`, then `claude`) and the cleanup command (`rm -rf <dir>`), one per line.
+- Hook: decide with the owner whether `try` is sensitive (recommended default: yes, `ask`, because it fetches and writes
+  files even if only under /tmp). Add it to the `permissions.ask` fragment if so.
+- Tests: PASS installs under the temp dir only; BLOCK refused; REVIEW needs the flag; real `.claude/skills` of the project
+  and of HOME unchanged; temp dir name pattern; printed commands.
+
+**F3. `skill-gate radar`, minimal** (spec + tests by Claude, new module `radar.py` + `cli.py` by Mistral).
+- Input `radar/interests.json` (validated: `topics` list of strings, optional `exclude`, `max_picks` 1-5, default 5,
+  `budget`: `max_queries`, `max_fetches`); missing or invalid file -> exit 30, no network.
+- Discovery source: open question for the owner before coding. `npx skills find` is not allowed without the owner's OK
+  (CLAUDE.md). Recommended default: a fixed allowlisted HTTPS JSON endpoint fetched through `realio` with the same size cap
+  and no redirects to other hosts; tests use a fake fetcher only (no network).
+- Drop skills already in either lock or in `radar/seen.json`; at most `max_picks` candidates; every candidate goes through
+  `check` (pre-scan, counts against `max_fetches`); stop when the budget is spent and say so in the digest.
+- Output `reports/radar-YYYY-MM-DD.md`: one card per pick (name, source@SHA, verdict and top findings, the skill's own
+  description marked as the author's claim, why it matches a topic in one line, the exact `check`/`install` command, with no
+  token for BLOCK). Candidate text is untrusted: no Markdown links or HTML from it, control characters stripped.
+- No install, ever. Not sensitive for the hook (it writes only under `reports/` and the cache); confirm with the owner.
+- Tests: budget limits, max picks, seen/lock filtering, invalid input, digest escaping of hostile descriptions, fake
+  fetcher and FakeScanner only.
+
+**F4. Live test results** (owner runs `docs/G4e-live-test.md` after `b066a02` and pastes the results).
+- Compare every step with the expected decisions table; each difference gets a cause (code, doc or expectation) and a fix
+  task or an owner question. Record the result in a "Live test G4e" section of `reports/G4-calibration.md` or a new
+  `reports/G4e-live-test-results.md`, with the ledger line, lock entry and hook outputs quoted as data.
+
+Then stop at the G4f checkpoint.
