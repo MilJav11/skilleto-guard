@@ -15,7 +15,10 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import claude_hook
 from . import realio
+from .claude_settings import enable as settings_enable
+from .claude_settings import preview as settings_preview
 from .gate import InstallRefused, Runtime
 from .gate import audit as gate_audit
 from .gate import check as gate_check
@@ -26,6 +29,7 @@ from .policy import load_policy
 from .state import Paths
 
 POLICY_FILE = Path(__file__).resolve().parent.parent / "policy" / "default.json"
+LAUNCHER_PATH = Path(__file__).resolve().parent.parent / "bin" / "skill-gate"
 
 _EXIT_BY_VERDICT = {"PASS": 0, "REVIEW": 10, "BLOCK": 20}
 
@@ -97,6 +101,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--skill", required=True)
 
     sub.add_parser("radar", help="skill radar digest (not available before G4)")
+
+    p = sub.add_parser("enable", help="enable host enforcement (hooks and permission rules) in a project")
+    p.add_argument("tool", choices=("claude-code",))
+    p.add_argument("--project", default=".")
+    p.add_argument("--dry-run", action="store_true")
+
+    p = sub.add_parser("hook", help="entry point for host hooks (used by the settings, not by people)")
+    p.add_argument("tool", choices=("claude-code",))
+    p.add_argument("event", choices=("pre-tool-use", "session-start"))
 
     return parser
 
@@ -178,16 +191,39 @@ _COMMANDS = {
 }
 
 
-def main(argv=None, runtime_factory=None, stdout=None, stderr=None) -> int:
+def main(argv=None, runtime_factory=None, stdout=None, stderr=None, stdin=None, env=None) -> int:
     if argv is None:
         argv = sys.argv[1:]
     if stdout is None:
         stdout = sys.stdout
     if stderr is None:
         stderr = sys.stderr
+    if stdin is None:
+        stdin = sys.stdin
+    if env is None:
+        env = os.environ
     stderr = _SafeStream(stderr)
 
     args = _build_parser().parse_args(argv)
+
+    # enable and hook never build a runtime (they run inside the host's own process).
+    if args.command == "hook":
+        return claude_hook.main([args.event], stdin, stdout, stderr, env)
+    if args.command == "enable":
+        try:
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            if args.dry_run:
+                path, merged = settings_preview(args.project, str(LAUNCHER_PATH))
+                _emit({"path": str(path), "settings": merged}, stdout)
+            else:
+                result = settings_enable(args.project, str(LAUNCHER_PATH), stamp)
+                _emit(result, stdout)
+                state = "enabled" if result["changed"] else "already enabled"
+                print(f"skill-gate: claude-code enforcement {state} in {result['path']}", file=stderr)
+        except GateError as error:
+            print(f"skill-gate: {error}", file=stderr)
+            return 30
+        return 0
 
     if args.command in ("try", "radar"):
         print(f"skill-gate: {args.command} is not available before G4", file=stderr)

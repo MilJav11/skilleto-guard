@@ -90,6 +90,23 @@ def _contained_dir(path: Path, base: Path) -> Path:
     return path
 
 
+def _no_links(rt: Runtime, scope: str, target: Path, project_path: Path, files: tuple[Path, ...]) -> None:
+    """Refuse if any part of target below the scope base, or any state file, is a symlink (G2 fix, Claude).
+
+    Checking only the final folder is not enough: a linked `.claude` or `.claude/skills` would make install
+    copy, and uninstall rmtree, outside the folder the gate computed. A linked ledger would append elsewhere.
+    """
+    base = project_path if scope == "project" else rt.paths.home
+    current = base
+    for part in target.relative_to(base).parts:
+        current = current / part
+        if current.is_symlink():
+            raise GateError(f"refusing to use {target}: {current} is a symlink")
+    for path in files:
+        if path.is_symlink():
+            raise GateError(f"refusing to use {path}: it is a symlink")
+
+
 def check(source_text: str, name: str, rt: Runtime) -> CheckResult:
     validate_skill_name(name)
     src = parse_source(source_text)
@@ -162,14 +179,16 @@ def install(source_text: str, name: str, scope: str, token: str, rt: Runtime, pr
 
     project_path = Path(project).resolve()
     target = rt.paths.skill_dir(scope, name, project_path)
-    if target.is_symlink():
-        raise GateError(f"refusing to install over a symlink: {target}")
     lock_path = rt.paths.lock_file(scope, project_path)
     ledger_path = rt.paths.ledger_file(scope, project_path)
+    _no_links(rt, scope, target, project_path, (lock_path, ledger_path))
     lock = load_lock(lock_path)
 
     stamp = rt.now().strftime("%Y%m%dT%H%M%SZ")
-    backup = make_backup(target, rt.paths.backups, name, stamp) if target.exists() else None
+    backup = None
+    if target.exists():
+        _contained_dir(rt.paths.backups / f"{name}-{stamp}", rt.paths.cache)
+        backup = make_backup(target, rt.paths.backups, name, stamp)
 
     def rollback() -> None:
         if target.is_symlink():
@@ -216,14 +235,13 @@ def uninstall(name: str, scope: str, rt: Runtime, project) -> dict:
     expected = rt.paths.skill_dir(scope, name, project_path)
     lock_path = rt.paths.lock_file(scope, project_path)
     ledger_path = rt.paths.ledger_file(scope, project_path)
+    _no_links(rt, scope, expected, project_path, (lock_path, ledger_path))
     lock = load_lock(lock_path)
     entry = lock["skills"].get(name)
     if entry is None:
         raise GateError(f"{name!r} is not in the {scope} lock; refusing to remove anything")
     if entry.get("path") != str(expected):
         raise GateError(f"lock entry path does not match the expected path {expected}; refusing to remove anything")
-    if expected.is_symlink():
-        raise GateError(f"refusing to remove a symlink: {expected}")
 
     if expected.exists():
         shutil.rmtree(expected)

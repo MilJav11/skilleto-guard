@@ -57,3 +57,6 @@
 
 ## Checkpoint report (Slovak, at every stop)
 Commits (hashes, branch) · test and gate results · number of Mistral runs and how many passed review without Claude fixes · what is unverified · disagreements with DESIGN and open questions, each with a recommended default · a check for the owner that takes at most 5 minutes (one command per code block). Handoff file `reports/HANDOFF_<phase>.md` at the end of a phase.
+
+## Owner exception: install.sh tests (added by owner 2026-12-12)
+- The rule against running install.sh has one exception: tests in this repo may run this repo's own install.sh, only with HOME set to a fresh temporary directory, only from the local checkout as source, with no network access and no downloads. Running install.sh any other way stays forbidden.

@@ -15,6 +15,15 @@ Two ways to get new skills into an agent, both going through one safe path:
 
 Non-goals: autonomous installs without a human; unattended or production use; replacing the `skills` CLI; writing our own scanner.
 
+Further goals (owner, G1 approval, 2026-12-12):
+
+- **Multi-tool.** skill-gate works with as many AI coding tools as possible (Claude Code, Codex CLI, Gemini CLI, others). The core CLI
+  (`check`, `install`, `uninstall`, `list`, `audit`) stays tool-agnostic. Enforcement goes through thin per-tool adapters. v0.1 ships the
+  Claude Code adapter; every other tool uses the CLI directly. Before an adapter is designed, what the tool really supports (hooks,
+  permissions, skill folders) is checked in its official docs; anything not confirmed there is marked unverified (see `docs/G2-host-capabilities.md`).
+- **Simple and cheap in tokens.** The text the agent reads stays short: SKILL.md <= 3.5 kB, workflow.md <= 6 kB. One-command install.
+- **Credit.** The fork keeps upstream's LICENSE, adds its own copyright line, and the README clearly credits sgtkingo/Skilleto as the original author.
+
 ## 2. Core principle: enforcement lives in code, not in the prompt
 
 Community feedback on upstream (LinkedIn discussion): rules written in SKILL.md are only instructions to a language model and nothing enforces them. This fork splits responsibilities:
@@ -37,9 +46,9 @@ skilleto-guard/
   bin/skill-gate                    launcher; runs python3.12 -I, standard library only
   skill_gate/                       the gate's Python package (G1)
   policy/default.json               owner-editable; protected from agents
-  hooks/guard-skill-dirs.sh         Claude Code PreToolUse hook
-  hooks/session-audit.sh            Claude Code SessionStart hook (runs skill-gate audit)
-  templates/claude-settings.json    hooks + permissions to merge into .claude/settings.json
+  skill_gate/claude_hook.py         Claude Code adapter: PreToolUse guard + SessionStart audit, run as `skill-gate hook claude-code <event>`
+  skill_gate/claude_settings.py     settings fragment; `skill-gate enable claude-code` merges it into .claude/settings.json
+                                    (`--dry-run` prints it; no template file is kept)
   radar/interests.json              owner's topics
   tests/fixtures/                   inert test skills (see section 9)
   tests/                            unittest (stdlib), no network by default
@@ -101,14 +110,30 @@ Three verdicts. Fail closed: a scanner error is BLOCK, not PASS.
 
 ### Claude Code
 
-- `hooks/guard-skill-dirs.sh` as a PreToolUse hook, matcher `Bash|Write|Edit|MultiEdit`. Exit 2 with a reason when:
-  - a Bash command runs `skills add` / `npx skills add`, or uses `git clone`, `cp`, `mv`, `curl`, `wget`, `tar`, `unzip` with a target inside a skill folder (`.claude/skills`, `.agents/skills`, `~/.claude/skills`, `~/.agents/skills`, `.opencode/skills`);
-  - Write or Edit targets a path inside a skill folder or `policy/`, `hooks/`, `.claude/settings*.json`.
-  - The reason tells the agent to use `skill-gate check` instead.
-- `permissions.ask` for `Bash(skill-gate install:*)`, `Bash(skill-gate uninstall:*)`, `Bash(skill-gate check:*--deep*)`: Claude Code itself asks the owner, so the model cannot approve on his behalf.
-- SessionStart hook runs `skill-gate audit --quiet` and prints a warning if anything bypassed the gate.
+Adapter: `skill_gate/claude_hook.py` and `skill_gate/claude_settings.py`, enabled per target project with
+`skill-gate enable claude-code --project <dir>` (merges into `<dir>/.claude/settings.json`, keeps a backup, refuses if `disableAllHooks`
+is set). Facts behind it: `docs/G2-host-capabilities.md`; rules in detail: `docs/G2-enforcement.md`.
 
-Honest limits, to be written in README and SKILL.md: Bash pattern matching can be bypassed (for example `python -c`). The hook stops accidents and naive injections; it is not a sandbox. `audit` catches bypasses after the fact. The real boundary stays `ai-safe` (no git credentials, agent branch), diff review and the human prompt.
+- `permissions.ask` for `Bash(skill-gate install *)`, `Bash(skill-gate uninstall *)`, `Bash(skill-gate enable *)`: Claude Code asks the owner,
+  in every permission mode, and no hook can override it.
+- `permissions.deny` `Edit(...)` rules for skill folders (`.claude`, `.agents`, `.gemini`, `.opencode`, `.codex` `/skills`, any depth and in
+  home; `~/.config/opencode/skills`), `.claude/settings*.json`, `skill-gate.lock.json`, `skills-ledger.md` and the skill-gate runtime and
+  cache dirs; also `Bash(npx skills add *)`, `Bash(skills add *)`. Deny rules block in every mode and also cover analyzable Bash redirects and `tee`.
+- PreToolUse hook `skill-gate hook claude-code pre-tool-use`, matcher `Bash|Write|Edit|MultiEdit|NotebookEdit`, `onFailure: "block"`:
+  - skill-gate `install|uninstall|enable` only as one plain `skill-gate ...` command (then `ask`); any other form (full path, wrapper,
+    `python -m`, `&&`, `;`, `|`, redirect, substitution) is denied, so the ask rule cannot be sidestepped;
+  - skills-CLI writes (`skills add|install|update|remove`, also via `npx`, `bunx`, `pnpm dlx`, ...) are denied;
+  - a Bash command that mentions a protected path may only use read-only commands; Write/Edit/NotebookEdit to a protected path
+    (also through a symlink, any letter case) is denied;
+  - any error in the hook blocks the call (exit 2).
+- SessionStart hook `skill-gate hook claude-code session-start` runs `skill-gate audit` for the project and user scopes and shows problems to
+  the owner (`systemMessage`) and to Claude (`additionalContext`); it never blocks the session.
+- The hook command is the absolute path of the runtime that ran `enable`; each machine runs `enable` itself.
+
+Honest limits, to be written in README and SKILL.md: the hook reads command text, so `python3 -c` with a computed path, `eval` or
+`base64 ... | sh` can still write. It stops accidents and naive injections; it is not a sandbox. `audit` catches bypasses after the fact.
+Hooks run only after the workspace trust dialog is accepted. The real boundary stays `ai-safe` (no git credentials, agent branch), diff
+review and the human prompt.
 
 ### Vibe CLI executor
 
