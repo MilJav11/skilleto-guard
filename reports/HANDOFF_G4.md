@@ -73,3 +73,35 @@ Branch `agent/20261212-093927`, base `38c5af2`. **Not committed** (waiting for t
   rewritten (3 tests, flag `SKILL_GATE_REAL_SCANNER=1`): pin against the install, live findings = captures, live report shape =
   captures. Run with the flag: 3/3 OK. Mutations re-run on real data: 21/21 caught.
 - DESIGN section 4 exit-code text updated (owner's OK); CLAUDE.md: `scanner_map`, `scanner_pin` added to the protected list (owner's OK).
+
+## Current state (2026-12-12, after M12b)
+
+- Branch `agent/20261212-093927`. Commits so far: `0349579` G1, `cbbfdca` G2, `dc352b0` G2b, `a56bab5` G3, `a997019` G3b,
+  `38c5af2` G4 prep notes, `b073a75` G4 M12, `7941e2e` G4 M12b. No push, no merge; `main` untouched.
+- Tests: 287 OK, 3 skipped without the flag; with `SKILL_GATE_REAL_SCANNER=1` the 3 real-scanner tests pass (about 16 s).
+- SkillSpector v2.13.9 installed by the owner from git at the pinned commit (`~/tools/skillspector`, `uv sync --frozen`, Python 3.12,
+  symlink `~/.local/bin/skillspector`). Never from PyPI (OSV MAL-2026-6561).
+- Executor runs in G4: 1 (g4-m12a-a, passed its tests on the first run; one Claude review fix: run only the identified executable).
+- G3 scenarios: not run yet. Runnable now: 1, 6 (after `SKILL_GATE_UPDATE=1 ... install.sh`), and 2 to 5 once the public fixtures
+  repo exists (docs/G4-prep.md section 2); the scanner part is no longer a blocker.
+
+## Next tasks
+
+a. **DESIGN: why the structural symlink check stays mandatory** (Claude, docs only, owner reviews the text).
+   Record in DESIGN section 4 (step 2, structure) that SkillSpector v2.13.9 does not flag a symlink that escapes the skill folder:
+   a skill whose SKILL.md does not mention the link scans complete with no issues; `fixture-symlink-escape` was only partial because
+   its SKILL.md names `notes.md`. So `structure.symlink_escape` (and the tar `data` filter in `fetch_skill`) must never be made optional
+   or delegated to the scanner. Evidence: `tests/fixtures/skillspector-v2.13.9/fixture-symlink-escape.json` and the M12b log above.
+b. **Mistral task: scanner findings on an incomplete scan** (spec and failing tests by Claude first; `scanners.py` only).
+   Today an incomplete report (`analysis_completeness.is_complete` false) returns only `scanner.error`, hiding what the scanner did
+   find (binary-blob: AE1 and SC9 HIGH). Change: still return the `scanner.error` finding (CRITICAL, scanner_error, so the verdict
+   stays BLOCK), and also return the parsed issues, so the owner sees them. They must not change the verdict on their own: either
+   mark them informational (e.g. severity capped at LOW with the original severity in the message) or keep them in a separate
+   `ScanResult` field shown in `check` output. Decide the shape in the spec; it must not let a partial scan ever yield PASS or REVIEW.
+   The other fail-closed rules (execution_successful, llm_requested, suppressed, schema errors) keep returning `scanner.error` only.
+   Test with the real `fixture-binary-blob.json` capture; mutation-check that the verdict stays BLOCK.
+c. **Calibration on real trusted skills** (owner picks the skills; network only through `skill-gate check`, `--no-llm`).
+   Run `skill-gate check` on a small set of widely used, trusted skills (for example Anthropic's own public skills) and record
+   verdicts, findings and `is_complete`. Goal: measure false positives of our rules and of the mapping (especially rules mapped to
+   `scanner_unmapped`, which block at HIGH) before G5. Do not change the mapping or the policy from the results without the owner;
+   report each disagreement with a recommendation. Store any captured reports only if the skills' licences allow it.
