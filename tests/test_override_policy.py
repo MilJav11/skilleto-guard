@@ -6,7 +6,7 @@ source.*, rule.*, scanner.error, scanner.unpinned and scanner.partial are never 
 
 import unittest
 
-from skill_gate.model import Finding, GateError
+from skill_gate.model import Finding, GateError, PolicyError
 from skill_gate.policy import (
     OVERRIDE_REASON_FORBIDDEN, evaluate, override_blockers, validate_override_reason,
 )
@@ -172,3 +172,41 @@ class OverrideReasonTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ObfuscatedTextOverrideTest(unittest.TestCase):
+    """G4e E2 (owner decision): a SkillSpector `obfuscated_instruction_text` partial whose files pass skill-gate's
+    hidden-character check becomes `scanner.obfuscated_text` HIGH (obfuscation, source skillspector): BLOCK by the
+    floor, overridable. Exactly that shape; anything else stays not overridable. Written by Claude."""
+
+    def finding(self, rule="scanner.obfuscated_text", severity="HIGH", category="obfuscation", source="skillspector"):
+        return Finding(rule, severity, category, "m", file="references/x.md", source=source)
+
+    def test_the_exact_shape_blocks_and_is_overridable(self):
+        policy = default_policy()
+        verdict = evaluate([self.finding()], policy)
+        self.assertEqual(verdict.verdict, "BLOCK")
+        self.assertEqual(override_blockers([self.finding()], policy), ())
+        self.assertEqual(override_blockers([self.finding(), scanner("RA1"), scanner("AS1")], policy), ())
+
+    def test_the_floor_blocks_it_even_if_the_policy_drops_obfuscation(self):
+        policy = default_policy()
+        policy["block"]["high_in_categories"] = [c for c in policy["block"]["high_in_categories"] if c != "obfuscation"]
+        with self.assertRaises(PolicyError):  # the floor cannot be dropped at all
+            evaluate([self.finding()], policy)
+
+    def test_other_shapes_are_not_overridable(self):
+        cases = {
+            "critical": self.finding(severity="CRITICAL"),
+            "our source": self.finding(source="skill-gate"),
+            "other category": self.finding(category="scanner_error"),
+            "partial category": self.finding(category="scanner_partial", severity="CRITICAL"),
+            "other scanner.* rule": self.finding(rule="scanner.error", category="scanner_error"),
+            "prefix trick": self.finding(rule="scanner.obfuscated_text2"),
+            "suffix trick": self.finding(rule="xscanner.obfuscated_text"),
+        }
+        for label, finding in cases.items():
+            with self.subTest(label=label):
+                verdict = evaluate([finding], default_policy())
+                self.assertEqual(verdict.verdict, "BLOCK")
+                self.assertEqual(len(override_blockers([finding], default_policy())), 1)

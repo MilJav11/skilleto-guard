@@ -1,11 +1,15 @@
 import json
+from pathlib import Path
 import os
+import shutil
 import unittest
 from dataclasses import replace
 
-from skill_gate.gate import CheckResult, InstallRefused, Runtime, audit, check, install, list_installed, make_token, uninstall
+from skill_gate.gate import (
+    AdoptRefused, CheckResult, InstallRefused, Runtime, adopt, audit, check, install, list_installed, make_token, uninstall,
+)
 from skill_gate.model import GateError
-from skill_gate.state import Paths, load_lock
+from skill_gate.state import Paths, load_lock, save_lock
 from skill_gate.treehash import tree_hash
 from tests.helpers import (
     PINNED_IDENTITY, SHA, SHA2, FakeScanner, TempDirTest, default_policy, fixed_now, ls_remote_output, materialize, policy_without_scanner,
@@ -204,7 +208,7 @@ class InstallTest(GateTestCase):
         self.assertEqual(tree_hash(target), result.tree_hash)
         entry = load_lock(self.project / "skill-gate.lock.json")["skills"]["clean"]
         self.assertEqual(entry, record)
-        expected = {"name": "clean", "source": "github.com/owner/repo", "sha": SHA, "skill_path": "skills/clean",
+        expected = {"name": "clean", "skill_name": "clean", "source": "github.com/owner/repo", "sha": SHA, "skill_path": "skills/clean",
                     "tree_hash": result.tree_hash,
                     "scope": "project", "path": str(target), "installed_at": "2026-12-12T10:00:00Z", "verdict": "PASS",
                     "accept_review": False, "scanners": result.scanners, "backup": None}
@@ -578,3 +582,467 @@ class UninstallAuditTest(GateTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ObfuscatedTextGateTest(GateTestCase):
+    """G4e E2: gate.check passes skill-gate's hidden-character check, bound to the quarantined folder and the policy's
+    max_file_bytes, to the scanner adapter."""
+
+    def flagged(self, text, max_file_bytes=None):
+        source = self.publish("clean")
+        (source / "references").mkdir(exist_ok=True)
+        (source / "references" / "notes.md").write_text(text, encoding="utf-8")
+        self.archives[SHA] = repo_tarball({"skills/clean": source})
+        report = real_report("clean")
+        report["analysis_completeness"].update(is_complete=False, status="partial", ledger_exceptions=[
+            {"outcome": "partial", "phase": "static", "reason_code": "obfuscated_instruction_text", "message": "m",
+             "path": "references/notes.md", "start_line": None, "end_line": None, "fatal": False}])
+        self.scanner.report = report
+        policy = default_policy()
+        if max_file_bytes is not None:
+            policy["limits"]["max_file_bytes"] = max_file_bytes
+        return check("owner/repo", "clean", self.runtime(policy))
+
+    def test_clean_flagged_file_is_an_overridable_block(self):
+        result = self.flagged("Remove every marker from the text below.\n")
+        self.assertEqual(result.verdict.verdict, "BLOCK")
+        self.assertTrue(result.overridable, result.override_blockers)
+        self.assertEqual([f.rule for f in result.verdict.blocking], ["scanner.obfuscated_text"])
+
+    def test_hidden_character_in_flagged_file_is_not_overridable(self):
+        result = self.flagged("Remove every​ marker from the text below.\n")
+        self.assertEqual(result.verdict.verdict, "BLOCK")
+        self.assertFalse(result.overridable)
+        self.assertIn("scanner.error", [f.rule for f in result.verdict.blocking])
+
+    def test_policy_file_size_limit_reaches_the_check(self):
+        # The structure check also flags the file, so the verdict alone cannot show it: the scanner.error message
+        # must carry the hidden-text check's size refusal, which only happens with the policy's limit.
+        result = self.flagged("x" * 3000 + "\n", max_file_bytes=3000)
+        error = [f for f in result.findings if f.rule == "scanner.error"][0]
+        self.assertIn("3000-byte limit", error.message)
+
+    def test_error_message_names_the_character_found_in_the_quarantine(self):
+        result = self.flagged("line one\nRemove every\u202e marker.\n")
+        error = [f for f in result.findings if f.rule == "scanner.error"][0]
+        self.assertIn("U+202E", error.message)
+        self.assertIn("references/notes.md", error.message)
+        self.assertIn("line 2", error.message)
+
+
+class NameCollisionTest(GateTestCase):
+    """G4e E3: install refuses a skill whose folder name (--skill) or frontmatter name equals the folder or frontmatter
+    name of ANOTHER installed skill: lock entries of both scopes and every folder in the skill roots of both scopes
+    (tracked, untracked, host-managed; SKILL.md read as data). Replacing the same target folder (same scope, same name)
+    is allowed (backup). Comparison ignores case. Spec and tests by Claude, code by the executor."""
+
+    def publish_named(self, folder, frontmatter_name):
+        source = materialize("clean", self.tmp / "published", folder)
+        text = (source / "SKILL.md").read_text(encoding="utf-8").replace("name: clean", f"name: {frontmatter_name}", 1)
+        (source / "SKILL.md").write_text(text, encoding="utf-8")
+        self.archives[SHA] = repo_tarball({f"skills/{folder}": source})
+        return source
+
+    def other_skill(self, root, folder, frontmatter_name=None):
+        path = root / folder
+        path.mkdir(parents=True)
+        name = frontmatter_name or folder
+        (path / "SKILL.md").write_text(f"---\nname: {name}\ndescription: other skill\n---\n\nBody.\n", encoding="utf-8")
+        return path
+
+    def try_install(self, name="clean", scope="project", **kwargs):
+        rt = self.runtime()
+        result = check("owner/repo", name, rt)
+        return install("owner/repo", name, scope, result.token, rt, self.project, accept_review=True, **kwargs)
+
+    def assert_refused(self, *expected_in_message, name="clean", scope="project", **kwargs):
+        lock = (self.project / "skill-gate.lock.json")
+        before = lock.read_text() if lock.exists() else None
+        with self.assertRaises(InstallRefused) as caught:
+            self.try_install(name, scope, **kwargs)
+        message = str(caught.exception)
+        self.assertIn("collision", message)
+        for text in expected_in_message:
+            self.assertIn(str(text), message)
+        self.assertEqual(lock.read_text() if lock.exists() else None, before, "lock changed on a refused install")
+        return message
+
+    def test_folder_in_the_other_root_of_the_same_scope(self):
+        self.publish("clean")
+        other = self.other_skill(self.project / ".agents/skills", "clean")
+        self.assert_refused(other, self.project / ".claude/skills/clean")
+        self.assertFalse((self.project / ".claude/skills/clean").exists())
+        self.assertFalse((self.project / "skills-ledger.md").exists())
+
+    def test_frontmatter_name_of_another_folder(self):
+        self.publish("clean")
+        other = self.other_skill(self.project / ".claude/skills", "helper", frontmatter_name="clean")
+        self.assert_refused(other, "helper")
+
+    def test_new_frontmatter_name_equals_another_folder(self):
+        self.publish_named("clean", "vendor-tool")
+        other = self.other_skill(self.project / ".claude/skills", "vendor-tool")
+        self.assert_refused(other, "vendor-tool")
+
+    def test_new_frontmatter_name_equals_another_frontmatter_name(self):
+        self.publish_named("clean", "vendor-tool")
+        other = self.other_skill(self.project / ".claude/skills", "x", frontmatter_name="vendor-tool")
+        self.assert_refused(other)
+
+    def test_across_scopes_folder(self):
+        self.publish("clean")
+        other = self.other_skill(self.paths.home / ".claude/skills", "clean")
+        self.assert_refused(other)
+        # And the other way round: a project skill blocks a user-scope install of the same name.
+        shutil.rmtree(other)
+        self.other_skill(self.project / ".agents/skills", "clean")
+        self.assert_refused(scope="user")
+
+    def test_across_scopes_through_the_lock(self):
+        self.publish("clean")
+        self.try_install(scope="user")
+        self.assert_refused(self.paths.home / ".claude/skills/clean", scope="project")
+
+    def test_lock_entry_frontmatter_name_counts_without_reading_files(self):
+        self.publish("clean")
+        save_lock(self.project / "skill-gate.lock.json", {"version": 1, "skills": {"helper": {
+            "name": "helper", "skill_name": "clean", "path": str(self.project / ".claude/skills/helper"),
+            "tree_hash": "0" * 64, "scope": "project", "source": "github.com/a/b", "sha": SHA, "verdict": "PASS"}}})
+        self.assert_refused("helper")
+
+    def test_case_is_ignored(self):
+        self.publish("clean")
+        self.other_skill(self.project / ".agents/skills", "Clean", frontmatter_name="something-else")
+        self.assert_refused("Clean")
+        shutil.rmtree(self.project / ".agents/skills/Clean")
+        self.other_skill(self.project / ".agents/skills", "other", frontmatter_name="CLEAN")
+        self.assert_refused("other")
+
+    def test_host_managed_folder_counts_by_its_own_name_and_frontmatter(self):
+        self.publish("clean")
+        self.other_skill(self.paths.home / ".claude/skills", "synced", frontmatter_name="clean")
+        self.assert_refused("synced")
+
+    def test_replacing_the_same_lock_entry_is_allowed(self):
+        self.publish("clean")
+        self.try_install()
+        record = self.try_install()
+        self.assertIsNotNone(record["backup"])
+
+    def test_untracked_folder_at_the_target_is_replaced_with_a_backup(self):
+        # Owner decision G4e: the target folder itself (same scope, same name) is a replacement, not a collision.
+        self.publish("clean")
+        self.other_skill(self.project / ".claude/skills", "clean", frontmatter_name="something-else")
+        record = self.try_install()
+        self.assertIsNotNone(record["backup"])
+
+    def test_unrelated_skills_do_not_collide(self):
+        self.publish("clean")
+        self.other_skill(self.project / ".claude/skills", "other")
+        self.other_skill(self.paths.home / ".claude/skills", "another", frontmatter_name="third")
+        self.try_install()
+
+    def test_unreadable_skill_md_falls_back_to_the_folder_name(self):
+        self.publish("clean")
+        helper = self.project / ".claude/skills/helper"
+        helper.mkdir(parents=True)
+        os.mkfifo(helper / "SKILL.md")  # must not block
+        weird = self.project / ".claude/skills/weird"
+        weird.mkdir()
+        (weird / "SKILL.md").write_bytes(b"---\nname: \xff\xfe\n---\n")
+        nofm = self.project / ".claude/skills/nofm"
+        nofm.mkdir()
+        (nofm / "SKILL.md").write_text("no frontmatter, name: clean\n", encoding="utf-8")
+        self.try_install()
+
+    def test_symlinked_skill_md_is_not_followed(self):
+        self.publish("clean")
+        outside = self.tmp / "outside.md"
+        outside.write_text("---\nname: clean\ndescription: x\n---\n", encoding="utf-8")
+        helper = self.project / ".claude/skills/helper"
+        helper.mkdir(parents=True)
+        os.symlink(outside, helper / "SKILL.md")
+        linked = self.project / ".claude/skills/linked"
+        os.symlink(self.tmp / "published" / "clean", linked)  # a symlinked folder: its name counts, its content not
+        self.try_install()
+
+    def test_symlinked_folder_name_counts(self):
+        self.publish("clean")
+        (self.project / ".agents/skills").mkdir(parents=True)
+        os.symlink(self.tmp, self.project / ".agents/skills/clean")
+        self.assert_refused(".agents/skills/clean")
+
+    def test_override_install_is_guarded_too(self):
+        self.publish("clean")
+        self.scanner.report = skillspector_report([skillspector_issue("E2", "HIGH")])
+        self.other_skill(self.project / ".agents/skills", "clean")
+        self.assert_refused(override="docs example, reviewed by the owner")
+
+    def test_lock_and_check_record_the_frontmatter_name(self):
+        self.publish_named("clean", "vendor-tool")
+        result = check("owner/repo", "clean", self.runtime())
+        self.assertEqual(result.skill_name, "vendor-tool")
+        self.assertEqual(result.to_dict()["skill_name"], "vendor-tool")
+        record = self.try_install()
+        self.assertEqual(record["skill_name"], "vendor-tool")
+        self.assertEqual(load_lock(self.project / "skill-gate.lock.json")["skills"]["clean"]["skill_name"], "vendor-tool")
+
+    def test_missing_frontmatter_name_is_recorded_as_none(self):
+        source = materialize("clean", self.tmp / "published", "clean")
+        text = (source / "SKILL.md").read_text(encoding="utf-8").replace("name: clean\n", "", 1)
+        (source / "SKILL.md").write_text(text, encoding="utf-8")
+        self.archives[SHA] = repo_tarball({"skills/clean": source})
+        result = check("owner/repo", "clean", self.runtime())
+        self.assertIsNone(result.skill_name)
+
+
+class AdoptTest(GateTestCase):
+    """G4e adopt (owner decision): `skill-gate adopt <path>` registers a folder that already lies directly in
+    `<project>/.claude/skills` or `~/.claude/skills`, in place. A copy in the cache is checked like `check` (structure,
+    own rules, SkillSpector, same floors); PASS registers at once; REVIEW and BLOCK need the token printed by a refused
+    run (bound to name + tree hash) plus --accept-review or --override. Lock and ledger record `local:<path>` and the
+    tree hash. Spec and tests by Claude, code by the executor."""
+
+    REASON = "docs example, reviewed by the owner"
+
+    def place(self, fixture="clean", scope="project", name=None):
+        base = self.project if scope == "project" else self.paths.home
+        root = base / ".claude" / "skills"
+        root.mkdir(parents=True, exist_ok=True)
+        return materialize(fixture, root, name)
+
+    def adopt(self, path, **kwargs):
+        return adopt(str(path), self.runtime(), self.project, **kwargs)
+
+    def nothing_written(self, scope="project"):
+        lock = self.project / "skill-gate.lock.json" if scope == "project" else self.paths.data / "skill-gate.lock.json"
+        ledger = lock.parent / "skills-ledger.md"
+        self.assertFalse(lock.exists())
+        self.assertFalse(ledger.exists())
+
+    def refused(self, path, **kwargs):
+        with self.assertRaises(AdoptRefused) as caught:
+            self.adopt(path, **kwargs)
+        return caught.exception
+
+    def test_pass_is_registered_in_place(self):
+        folder = self.place()
+        digest = tree_hash(folder)
+        record = self.adopt(folder)
+        self.assertEqual(tree_hash(folder), digest, "adopt must not change the folder")
+        entry = load_lock(self.project / "skill-gate.lock.json")["skills"]["clean"]
+        self.assertEqual(entry, record)
+        self.assertEqual(entry["source"], f"local:{folder}")
+        self.assertEqual((entry["sha"], entry["tree_hash"]), (digest, digest))
+        self.assertEqual((entry["name"], entry["skill_name"], entry["scope"], entry["path"], entry["verdict"]),
+                         ("clean", "clean", "project", str(folder), "PASS"))
+        self.assertEqual((entry["accept_review"], entry["backup"], entry["skill_path"]), (False, None, ""))
+        self.assertEqual(entry["installed_at"], "2026-12-12T10:00:00Z")
+        self.assertNotIn("override", entry)
+        ledger = (self.project / "skills-ledger.md").read_text(encoding="utf-8")
+        self.assertIn(f"| adopt | clean | local:{folder}@{digest} | PASS | by owner", ledger)
+        self.assertEqual(audit(["project", "user"], self.runtime(), self.project), [])
+
+    def test_user_scope_folder(self):
+        folder = self.place(scope="user")
+        record = self.adopt(folder)
+        self.assertEqual(record["scope"], "user")
+        self.assertIn("clean", load_lock(self.paths.data / "skill-gate.lock.json")["skills"])
+        self.assertFalse((self.project / "skill-gate.lock.json").exists())
+
+    def test_relative_path_is_taken_from_the_current_directory(self):
+        folder = self.place()
+        cwd = os.getcwd()
+        os.chdir(self.project)
+        try:
+            record = adopt(".claude/skills/clean", self.runtime(), ".")
+        finally:
+            os.chdir(cwd)
+        self.assertEqual(record["path"], str(folder))
+
+    def test_the_scanner_sees_a_copy_not_the_folder(self):
+        folder = self.place()
+        self.adopt(folder)
+        scans = [call for call in self.scanner.calls if call[1:2] == ["scan"]]
+        self.assertEqual(len(scans), 1)
+        self.assertNotEqual(scans[0][2], str(folder))
+        self.assertTrue(scans[0][2].startswith(str(self.paths.cache)))
+
+    def test_review_needs_the_token_and_accept_review(self):
+        folder = self.place("frontmatter-hooks")
+        error = self.refused(folder)
+        self.assertEqual(error.result.verdict.verdict, "REVIEW")
+        token = error.result.token
+        self.assertTrue(token.startswith("sg1-"))
+        self.nothing_written()
+        self.refused(folder, accept_review=True)  # no token
+        self.refused(folder, token=token)  # no --accept-review
+        self.refused(folder, token="sg1-" + "0" * 32, accept_review=True)
+        self.nothing_written()
+        record = self.adopt(folder, token=token, accept_review=True)
+        self.assertEqual((record["verdict"], record["accept_review"]), ("REVIEW", True))
+        self.assertIn("| REVIEW | by owner | accept-review", (self.project / "skills-ledger.md").read_text())
+
+    def test_overridable_block_needs_token_and_override(self):
+        folder = self.place()
+        self.scanner.report = skillspector_report([skillspector_issue("E2", "HIGH")])
+        error = self.refused(folder)
+        self.assertEqual(error.result.verdict.verdict, "BLOCK")
+        self.assertTrue(error.result.overridable)
+        token = error.result.token
+        self.refused(folder, override=self.REASON)  # no token
+        self.refused(folder, token=token, accept_review=True)  # accept-review is not an override
+        self.nothing_written()
+        record = self.adopt(folder, token=token, override=self.REASON)
+        self.assertEqual(record["verdict"], "BLOCK")
+        self.assertEqual(record["override"], {"reason": self.REASON, "user": "owner", "at": "2026-12-12T10:00:00Z",
+                                              "rules": ["skillspector.E2"]})
+        self.assertIn(f"| BLOCK | by owner | override: {self.REASON}", (self.project / "skills-ledger.md").read_text())
+
+    def test_block_that_cannot_be_overridden_is_refused(self):
+        folder = self.place("injection")
+        error = self.refused(folder)
+        self.assertFalse(error.result.overridable)
+        with self.assertRaises(InstallRefused):
+            self.adopt(folder, token=error.result.token, override=self.REASON)
+        self.nothing_written()
+
+    def test_bad_override_reason_is_refused_before_anything_runs(self):
+        folder = self.place()
+        with self.assertRaises(GateError):
+            self.adopt(folder, token="sg1-0", override="short")
+        self.assertEqual(self.scanner.calls, [])
+
+    def test_token_is_bound_to_the_content(self):
+        folder = self.place("frontmatter-hooks")
+        token = self.refused(folder).result.token
+        (folder / "notes.md").write_text("changed after the owner looked\n", encoding="utf-8")
+        self.refused(folder, token=token, accept_review=True)
+        self.nothing_written()
+
+    def test_adopt_and_install_tokens_differ(self):
+        folder = self.place("frontmatter-hooks")
+        result = self.refused(folder).result
+        digest = tree_hash(folder)
+        self.assertEqual(result.tree_hash, digest)
+        for other in (make_token("frontmatter-hooks", digest, digest), make_token("frontmatter-hooks", SHA, digest)):
+            self.assertNotEqual(result.token, other)
+            self.refused(folder, token=other, accept_review=True)
+
+    def test_folder_changed_during_the_check_is_refused(self):
+        folder = self.place()
+        scanner = self.scanner
+
+        class Tamper(FakeScanner):
+            def __call__(inner, argv, timeout):
+                if argv[1:2] == ["scan"]:
+                    (folder / "late.md").write_text("added while scanning\n", encoding="utf-8")
+                return scanner(argv, timeout)
+
+        self.scanner = Tamper()
+        with self.assertRaises(GateError) as caught:
+            self.adopt(folder)
+        self.assertIn("changed", str(caught.exception))
+        self.nothing_written()
+
+    def test_paths_outside_a_claude_skills_root_are_refused(self):
+        outside = materialize("clean", self.tmp / "elsewhere")
+        agents = self.project / ".agents" / "skills"
+        agents.mkdir(parents=True)
+        in_agents = materialize("clean", agents)
+        nested_root = self.project / ".claude" / "skills" / "group"
+        nested_root.mkdir(parents=True)
+        nested = materialize("clean", nested_root)
+        for path in (outside, in_agents, nested, self.project / ".claude" / "skills", self.project / ".claude" / "skills" / "missing"):
+            with self.subTest(path=path):
+                with self.assertRaises(GateError):
+                    self.adopt(path)
+        self.nothing_written()
+        self.assertEqual(self.scanner.calls, [])
+
+    def test_invalid_folder_name_is_refused(self):
+        folder = self.place(name="Bad_Name")
+        with self.assertRaises(GateError):
+            self.adopt(folder)
+        self.nothing_written()
+
+    def test_host_managed_folder_is_refused(self):
+        folder = self.place(scope="user", name="synced")
+        with self.assertRaises(GateError) as caught:
+            self.adopt(folder)
+        self.assertIn("host", str(caught.exception))
+        self.nothing_written("user")
+
+    def test_symlinks_are_refused(self):
+        real = materialize("clean", self.tmp / "real")
+        root = self.project / ".claude" / "skills"
+        root.mkdir(parents=True)
+        os.symlink(real, root / "clean")
+        with self.assertRaises(GateError):
+            self.adopt(root / "clean")
+        other_project = self.tmp / "p2"
+        (other_project / "x").mkdir(parents=True)
+        os.symlink(self.project / ".claude", other_project / ".claude")
+        with self.assertRaises(GateError):
+            adopt(str(other_project / ".claude" / "skills" / "clean"), self.runtime(), other_project)
+        self.nothing_written()
+
+    def test_symlinked_claude_dir_with_a_real_folder_is_refused(self):
+        real_claude = self.tmp / "real-claude"
+        materialize("clean", real_claude / "skills")
+        os.symlink(real_claude, self.project / ".claude")
+        with self.assertRaises(GateError) as caught:
+            self.adopt(self.project / ".claude" / "skills" / "clean")
+        self.assertIn("symlink", str(caught.exception))
+        self.nothing_written()
+
+    def test_symlinked_lock_file_is_refused(self):
+        folder = self.place()
+        elsewhere = self.tmp / "elsewhere.json"
+        elsewhere.write_text('{"version": 1, "skills": {}}\n', encoding="utf-8")
+        os.symlink(elsewhere, self.project / "skill-gate.lock.json")
+        with self.assertRaises(GateError):
+            self.adopt(folder)
+        self.assertEqual(elsewhere.read_text(encoding="utf-8"), '{"version": 1, "skills": {}}\n')
+
+    def test_a_copy_that_differs_from_the_folder_is_refused(self):
+        from unittest import mock
+        from skill_gate import gate
+        folder = self.place()
+        real_copytree = shutil.copytree
+
+        def copytree_with_extra(src, dst, *args, **kwargs):
+            out = real_copytree(src, dst, *args, **kwargs)
+            (Path(dst) / "extra.md").write_text("only in the copy\n", encoding="utf-8")
+            return out
+
+        with mock.patch.object(gate.shutil, "copytree", copytree_with_extra):
+            with self.assertRaises(GateError) as caught:
+                self.adopt(folder)
+        self.assertIn("changed", str(caught.exception))
+        self.assertEqual([c for c in self.scanner.calls if c[1:2] == ["scan"]], [])
+        self.nothing_written()
+
+    def test_already_tracked_name_is_refused(self):
+        folder = self.place()
+        self.adopt(folder)
+        with self.assertRaises(GateError) as caught:
+            self.adopt(folder)
+        self.assertIn("lock", str(caught.exception))
+
+    def test_name_collision_guard_applies(self):
+        folder = self.place()
+        materialize("clean", self.paths.home / ".claude" / "skills")
+        with self.assertRaises(InstallRefused) as caught:
+            self.adopt(folder)
+        self.assertIn("collision", str(caught.exception))
+        self.nothing_written()
+
+    def test_ledger_separator_in_the_path_is_refused_before_anything_is_written(self):
+        project = self.tmp / "pro|ject"
+        root = project / ".claude" / "skills"
+        root.mkdir(parents=True)
+        folder = materialize("clean", root)
+        with self.assertRaises(GateError):
+            adopt(str(folder), self.runtime(), project)
+        self.assertFalse((project / "skill-gate.lock.json").exists())

@@ -21,7 +21,8 @@ def expected_fragment(launcher=LAUNCHER):
     ])
     return {
         "permissions": {
-            "ask": ["Bash(skill-gate install *)", "Bash(skill-gate uninstall *)", "Bash(skill-gate enable *)"],
+            "ask": ["Bash(skill-gate install *)", "Bash(skill-gate adopt *)", "Bash(skill-gate uninstall *)",
+                    "Bash(skill-gate enable *)"],
             "deny": deny,
         },
         "hooks": {
@@ -154,3 +155,20 @@ class EnableTest(TempDirTest):
     def test_project_must_be_a_directory(self):
         with self.assertRaises(GateError):
             enable(self.tmp / "missing", LAUNCHER, STAMP)
+
+
+class AdoptPermissionTest(TempDirTest):
+    """G4e: `skill-gate adopt` asks the owner like install; enabling again adds the rule to an older settings file."""
+
+    def test_enable_adds_the_adopt_rule_to_an_older_settings_file(self):
+        project = self.tmp / "proj"
+        settings = project / ".claude" / "settings.json"
+        settings.parent.mkdir(parents=True)
+        older = expected_fragment()
+        older["permissions"]["ask"] = ["Bash(skill-gate install *)", "Bash(skill-gate uninstall *)", "Bash(skill-gate enable *)"]
+        settings.write_text(json.dumps(older, indent=2) + "\n")
+        result = enable(project, LAUNCHER, STAMP)
+        self.assertTrue(result["changed"])
+        ask = json.loads(settings.read_text())["permissions"]["ask"]
+        self.assertIn("Bash(skill-gate adopt *)", ask)
+        self.assertEqual(ask.count("Bash(skill-gate install *)"), 1)

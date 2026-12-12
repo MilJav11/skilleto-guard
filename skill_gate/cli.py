@@ -19,7 +19,8 @@ from . import claude_hook
 from . import realio
 from .claude_settings import enable as settings_enable
 from .claude_settings import preview as settings_preview
-from .gate import InstallRefused, Runtime
+from .gate import AdoptRefused, InstallRefused, Runtime
+from .gate import adopt as gate_adopt
 from .gate import audit_report as gate_audit_report
 from .gate import check as gate_check
 from .gate import install as gate_install
@@ -85,6 +86,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--override", default=None)
     p.add_argument("--project", default=".")
 
+    p = sub.add_parser("adopt", help="register a skill folder that is already in .claude/skills (checked like install)",
+                       allow_abbrev=False)
+    p.add_argument("path")
+    p.add_argument("--project", default=".")
+    p.add_argument("--token", default=None)
+    p.add_argument("--accept-review", action="store_true")
+    p.add_argument("--override", default=None)
+
     p = sub.add_parser("uninstall", help="remove an installed skill using the lock")
     p.add_argument("name")
     p.add_argument("--scope", required=True, choices=("project", "user"))
@@ -126,9 +135,9 @@ def _scopes(scope: str) -> list[str]:
     return ["project", "user"] if scope == "all" else [scope]
 
 
-def _cmd_check(args, rt, stdout, stderr) -> int:
-    result = gate_check(args.source, args.skill, rt, path=args.path)
-    _emit(result.to_dict(), stdout)
+def _print_summary(result, stderr) -> str:
+    """The human summary lines shared by check and adopt. Returns the hint kind:
+    "review", "pass", "override" or "blocked" (no hint)."""
     verdict = result.verdict.verdict
     print(f"verdict: {verdict}", file=stderr)
     print(f"source: {result.source}@{result.sha}", file=stderr)
@@ -148,28 +157,37 @@ def _cmd_check(args, rt, stdout, stderr) -> int:
         if result.overridable:
             print("owner override possible: every blocking finding is a scanner issue (HIGH or lower); read them, then run:",
                   file=stderr)
-            hint = f"skill-gate install {args.source} --skill {args.skill}"
-            if args.path is not None:
-                hint += f" --path {args.path}"
-            hint += f' --scope project --token {result.token} --override "<reason>"'
-            print(hint, file=stderr)
-        else:
-            blockers = result.override_blockers
-            n = len(blockers)
-            print(f"no override possible ({n} finding{'' if n == 1 else 's'} cannot be overridden):", file=stderr)
-            for reason in blockers[:5]:
-                print(_safe("  " + reason), file=stderr)
-            if n > 5:
-                print(f"  +{n - 5} more", file=stderr)
-    else:
+            return "override"
+        blockers = result.override_blockers
+        n = len(blockers)
+        print(f"no override possible ({n} finding{'' if n == 1 else 's'} cannot be overridden):", file=stderr)
+        for reason in blockers[:5]:
+            print(_safe("  " + reason), file=stderr)
+        if n > 5:
+            print(f"  +{n - 5} more", file=stderr)
+        return "blocked"
+    return "review" if verdict == "REVIEW" else "pass"
+
+
+def _cmd_check(args, rt, stdout, stderr) -> int:
+    result = gate_check(args.source, args.skill, rt, path=args.path)
+    _emit(result.to_dict(), stdout)
+    hint_kind = _print_summary(result, stderr)
+    if hint_kind == "override":
+        hint = f"skill-gate install {args.source} --skill {args.skill}"
+        if args.path is not None:
+            hint += f" --path {args.path}"
+        hint += f' --scope project --token {result.token} --override "<reason>"'
+        print(hint, file=stderr)
+    elif hint_kind != "blocked":
         hint = f"skill-gate install {args.source} --skill {args.skill}"
         if args.path is not None:
             hint += f" --path {args.path}"
         hint += f" --scope project --token {result.token}"
-        if verdict == "REVIEW":
+        if hint_kind == "review":
             hint += " --accept-review"
         print(hint, file=stderr)
-    return _EXIT_BY_VERDICT[verdict]
+    return _EXIT_BY_VERDICT[result.verdict.verdict]
 
 
 def _cmd_install(args, rt, stdout, stderr) -> int:
@@ -180,6 +198,32 @@ def _cmd_install(args, rt, stdout, stderr) -> int:
         print(f"installed {entry['name']} ({entry['verdict']}, owner override) into {entry['path']}", file=stderr)
     else:
         print(f"installed {entry['name']} ({entry['verdict']}) into {entry['path']}", file=stderr)
+    return 0
+
+
+def _cmd_adopt(args, rt, stdout, stderr) -> int:
+    try:
+        entry = gate_adopt(args.path, rt, args.project, token=args.token, accept_review=args.accept_review,
+                           override=args.override)
+    except AdoptRefused as error:
+        result = error.result
+        _emit(result.to_dict(), stdout)
+        hint_kind = _print_summary(result, stderr)
+        path = result.to_dict()["source"][len("local:"):]
+        project = str(Path(args.project).resolve())
+        if hint_kind == "review":
+            print(f"skill-gate adopt {path} --project {project} --token {result.token} --accept-review",
+                  file=stderr)
+        elif hint_kind == "override":
+            print(f'skill-gate adopt {path} --project {project} --token {result.token} --override "<reason>"',
+                  file=stderr)
+        print(_safe(f"skill-gate: {error}"), file=stderr)
+        return 20
+    _emit(entry, stdout)
+    if "override" in entry:
+        print(f"adopted {entry['name']} ({entry['verdict']}, owner override) at {entry['path']}", file=stderr)
+    else:
+        print(f"adopted {entry['name']} ({entry['verdict']}) at {entry['path']}", file=stderr)
     return 0
 
 
@@ -227,6 +271,7 @@ def _cmd_audit(args, rt, stdout, stderr) -> int:
 _COMMANDS = {
     "check": _cmd_check,
     "install": _cmd_install,
+    "adopt": _cmd_adopt,
     "uninstall": _cmd_uninstall,
     "list": _cmd_list,
     "audit": _cmd_audit,

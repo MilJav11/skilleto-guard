@@ -64,6 +64,7 @@ skilleto-guard/
 |---|---|
 | `check <source> --skill <name> [--path <folder>]` | `--path` (repo-relative, last part = name) picks one folder when a repo has several skills of that name; without it several matches are an error that lists them. Resolve to `github.com/owner/repo` + full commit SHA. Fetch into quarantine `~/.cache/skill-gate/quarantine/<sha>/<name>/` (outside every skill folder, so no agent loads it). Run checks (4.1). Print verdict JSON + short human summary + an approval token bound to SHA and tree hash. Writes nothing to skill folders. |
 | `install <source> --skill <name> [--path <folder>] --scope project\|user --token <t> [--accept-review] [--override "<reason>"]` | Re-hash the quarantined copy; refuse if the hash differs from the token. Back up any existing skill of that name. Copy. Write lock + ledger. `--override`: see 4.2. |
+| `adopt <path> [--project <dir>] [--token <t>] [--accept-review] [--override "<reason>"]` | Register, in place, a skill folder that already lies directly in `<project>/.claude/skills/<name>` or `~/.claude/skills/<name>` (G4e). A copy in the cache gets the checks of 4.1 steps 2-4 with the same policy, floors and override rules. PASS registers at once; REVIEW and BLOCK are refused with the check result and a token bound to name and tree hash (own domain, never valid for `install`), and a second run needs that token plus `--accept-review` or `--override`. Host-managed folders, symlinks, names already in the lock and name collisions (4.3) are refused; the tree hash before the copy, of the copy and after the checks must match. Lock and ledger record `local:<path>` and the tree hash. Behind the owner's permission prompt like `install`. |
 | `uninstall <name>` | Remove using the lock entry; restore backup if one exists; ledger line. |
 | `list` | Installed skills from the lock with verdicts. |
 | `audit` | Compare skill folders against the lock: untracked skills, drifted files (hash changed after install), missing entries. Non-zero exit on any problem. |
@@ -92,6 +93,12 @@ skilleto-guard/
    at LOW), except when every ledger entry is a non-fatal partial with reason `static_parse_limit` or `reference_missing`:
    then one `scanner.partial` finding (MEDIUM, REVIEW) names the files, and the scanner's issues count at full severity
    (owner decision G4d R1). Any other or unknown reason, a malformed ledger or an empty one stays `scanner.error`.
+   G4e E2 (owner decision): entries with reason `obfuscated_instruction_text` may stand next to those two. SkillSpector
+   v2.13.9 uses it when its marker-removal reconstruction or its inter-character-separator check could not finish. Then
+   skill-gate's own hidden-character check (`skill_gate/unicode_check.py`: invisible, bidi, tag, private-use, control and
+   filler characters; the file read as data) runs on every flagged file. All clean: `scanner.partial` MEDIUM plus one
+   `scanner.obfuscated_text` HIGH (`obfuscation`) per flagged file, which is an overridable BLOCK, never REVIEW, because the
+   hidden-character check does not redo the scanner's analysis; the owner reads the file. Any problem: `scanner.error`.
 5. **skills.sh audits** (optional, network): if the skill is listed, read the Snyk, Socket and Gen Agent Trust Hub verdicts. A Fail escalates to at least HIGH. A failed lookup is a warning, never a pass.
 6. **Deep pass** (opt-in flag `--deep`, needs the owner's OK each time): SkillSpector with LLM passes, provider `claude_cli` (uses the local Claude login, no key). Only at approval time, only for a candidate the owner is seriously considering.
 7. **Second opinion** (opt-in, evaluated in G5 only): Cisco AI Defense `skill-scanner` static mode. Add only if it catches something SkillSpector misses on our fixtures.
@@ -115,13 +122,15 @@ Three verdicts. Fail closed: a scanner error is BLOCK, not PASS.
   is per install and never stored for reuse: the token binds name, SHA and tree hash, so new content needs a new check and
   a new override. `check` prints the override command only when an override is possible, else the reasons it is not, and
   no token. Floors are unchanged: an override is a recorded exception, not a policy change.
+  G4e E2: `scanner.obfuscated_text` HIGH (source skillspector, category `obfuscation`) is overridable in exactly that shape.
 
 `policy/default.json` holds thresholds and rule switches. No baselines or suppressions in v0.1: suppressed findings can hide a later shift toward malicious behavior.
 
 ### 4.3 Lock, ledger, backups
 
-- `skill-gate.lock.json` (machine-readable, per scope; not `skills-lock.json`, which the Skills CLI writes): name, source, SHA, repo path of the skill folder (`skill_path`), tree hash, scope, path, installed_at, verdict, scanner names and versions, and `override` when one was used.
-- `skills-ledger.md` (human-readable): one line per install, uninstall or override: date, skill, source@SHA, verdict, who approved.
+- `skill-gate.lock.json` (machine-readable, per scope; not `skills-lock.json`, which the Skills CLI writes): name, frontmatter name (`skill_name`, G4e), source, SHA, repo path of the skill folder (`skill_path`), tree hash, scope, path, installed_at, verdict, scanner names and versions, and `override` when one was used. An adopted folder has source `local:<path>`, SHA = tree hash and an empty `skill_path`.
+- Name collisions (G4e E3): `install` and `adopt` refuse a skill whose folder name or frontmatter name equals (ignoring case) the folder or frontmatter name of another skill in either scope: lock entries and every folder in `.claude/skills` and `.agents/skills` (tracked, untracked, host-managed; SKILL.md read as data). Replacing the same target folder is not a collision.
+- `skills-ledger.md` (human-readable): one line per install, adopt, uninstall or override: date, skill, source@SHA (`local:<path>@<tree hash>` for adopt), verdict, who approved.
 - Backups: `~/.cache/skill-gate/backups/<name>-<timestamp>/` before any overwrite.
 
 ## 5. Enforcement in hosts

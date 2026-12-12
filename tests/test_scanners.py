@@ -537,3 +537,155 @@ class PinTest(ScannerTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ObfuscatedTextPartialTest(ScannerTestCase):
+    """G4e E2 (owner decision): `obfuscated_instruction_text` entries next to R1-allowlisted ones. If skill-gate's
+    hidden-character check (injected as `hidden_text`) clears every flagged file: scanner.partial MEDIUM, one
+    scanner.obfuscated_text HIGH (obfuscation, overridable) per flagged file, issues at full severity. Otherwise the
+    error branch of today. Spec by Claude, code by the executor."""
+
+    OIT = "obfuscated_instruction_text"
+
+    entry = staticmethod(PartialAllowedTest.entry)
+
+    def partial(self, base, ledger):
+        report = copy.deepcopy(real_report(base))
+        report["analysis_completeness"].update(is_complete=False, status="partial", ledger_exceptions=ledger)
+        return report
+
+    def writing_skills_ledger(self):
+        # Shape of the real writing-skills ledger (calibration 2026-12-12).
+        return [self.entry("SKILL.md", "reference_missing", start_line=161, end_line=161),
+                self.entry("references/testing.md", self.OIT, analyzers=["static_patterns_prompt_injection"]),
+                self.entry("render-graphs.js", "static_parse_limit")]
+
+    def scan(self, report, hidden_text, exit_code=0):
+        self.checked = []
+
+        def check(rel):
+            self.checked.append(rel)
+            return hidden_text(rel)
+
+        return run_skillspector(self.skill, "skillspector", 300, FakeScanner(report, exit_code=exit_code), self.work, PIN,
+                                self.identify, hidden_text=check).findings
+
+    def test_cleared_files_give_an_overridable_high_finding(self):
+        findings = self.scan(self.partial("injection", self.writing_skills_ledger()), lambda rel: None, exit_code=1)
+        self.assertEqual(self.checked, ["references/testing.md"])
+        partial, oit, rest = findings[0], findings[1], findings[2:]
+        self.assertEqual((partial.rule, partial.severity, partial.category, partial.source, partial.file),
+                         ("scanner.partial", "MEDIUM", "scanner_partial", "skillspector", None))
+        self.assertTrue(partial.message.startswith(
+            "partial scan: some files were not fully inspected; partial: SKILL.md: reference_missing, "
+            "references/testing.md: obfuscated_instruction_text, render-graphs.js: static_parse_limit"), partial.message)
+        self.assertIn("hidden-character check found nothing in 1 flagged file", partial.message)
+        self.assertLessEqual(len(partial.message), 400)
+        self.assertEqual((oit.rule, oit.severity, oit.category, oit.source, oit.file, oit.line),
+                         ("scanner.obfuscated_text", "HIGH", "obfuscation", "skillspector", "references/testing.md", None))
+        self.assertIn("read the file", oit.message)
+        self.assertIn("does not re-check", oit.message)
+        self.assertEqual([(f.rule, f.severity, f.category) for f in rest], REAL_EXPECTED["injection"])
+        policy = default_policy()
+        self.assertEqual(evaluate(findings, policy).verdict, "BLOCK")
+
+    def test_cleared_file_alone_blocks_and_is_overridable(self):
+        from skill_gate.policy import override_blockers
+        findings = self.scan(self.partial("clean", [self.entry("a.md", self.OIT)]), lambda rel: None)
+        self.assertEqual([(f.rule, f.severity) for f in findings],
+                         [("scanner.partial", "MEDIUM"), ("scanner.obfuscated_text", "HIGH")])
+        self.assertEqual(evaluate(findings, default_policy()).verdict, "BLOCK")
+        self.assertEqual(override_blockers(findings, default_policy()), ())
+
+    def test_line_comes_from_the_ledger_when_valid(self):
+        for start, expected in ((12, 12), (None, None), (0, None), (-3, None), ("7", None), (True, None)):
+            with self.subTest(start_line=start):
+                ledger = [self.entry("a.md", self.OIT, start_line=start)]
+                findings = self.scan(self.partial("clean", ledger), lambda rel: None)
+                self.assertEqual(findings[1].line, expected)
+
+    def test_one_finding_per_distinct_flagged_file_in_report_order(self):
+        ledger = [self.entry("b.md", self.OIT), self.entry("a.md", self.OIT), self.entry("b.md", self.OIT),
+                  self.entry("c.js", "static_parse_limit")]
+        findings = self.scan(self.partial("clean", ledger), lambda rel: None)
+        self.assertEqual(self.checked, ["b.md", "a.md"])
+        self.assertEqual([(f.rule, f.file) for f in findings[1:]],
+                         [("scanner.obfuscated_text", "b.md"), ("scanner.obfuscated_text", "a.md")])
+        self.assertIn("found nothing in 2 flagged files", findings[0].message)
+
+    def test_a_hidden_character_keeps_the_error_branch(self):
+        problems = {"references/testing.md": "references/testing.md: hidden character U+200B ZERO WIDTH SPACE at line 4"}
+        findings = self.scan(self.partial("injection", self.writing_skills_ledger()), problems.get, exit_code=1)
+        self.assertEqual((findings[0].rule, findings[0].severity, findings[0].category),
+                         ("scanner.error", "CRITICAL", "scanner_error"))
+        self.assertIn("U+200B", findings[0].message)
+        self.assertLessEqual(len(findings[0].message), 400)
+        self.assertNotIn("scanner.obfuscated_text", [f.rule for f in findings])
+        self.assertNotIn("scanner.partial", [f.rule for f in findings])
+        self.assertEqual({f.severity for f in findings[1:]}, {"LOW"})
+
+    def test_one_bad_file_among_several_keeps_the_error_branch(self):
+        ledger = [self.entry("a.md", self.OIT), self.entry("b.md", self.OIT)]
+        findings = self.scan(self.partial("clean", ledger), lambda rel: "b.md: not valid UTF-8" if rel == "b.md" else None)
+        self.assertEqual([f.rule for f in findings], ["scanner.error"])
+
+    def test_the_first_problem_is_reported(self):
+        ledger = [self.entry("a.md", self.OIT), self.entry("b.md", self.OIT)]
+        findings = self.scan(self.partial("clean", ledger), lambda rel: f"{rel}: hidden character")
+        self.assertIn("hidden-character check: a.md: hidden character", findings[0].message)
+        self.assertEqual(self.checked, ["a.md"])
+
+    def test_a_failing_check_keeps_the_error_branch(self):
+        def boom(rel):
+            raise OSError("disk")
+        findings = self.scan(self.partial("clean", [self.entry("a.md", self.OIT)]), boom)
+        self.assertEqual([f.rule for f in findings], ["scanner.error"])
+
+    def test_anything_but_none_from_the_check_is_a_problem(self):
+        # Review fix (Claude): fail closed on an empty string or a non-string result, not only on a non-empty string.
+        for value in ("", True, 1, [], object()):
+            with self.subTest(value=repr(value)):
+                findings = self.scan(self.partial("clean", [self.entry("a.md", self.OIT)]), lambda rel: value)
+                self.assertEqual([f.rule for f in findings], ["scanner.error"])
+
+    def test_without_the_check_the_error_branch_stays(self):
+        report = self.partial("clean", [self.entry("a.md", self.OIT)])
+        findings = self.run_with(FakeScanner(report)).findings  # no hidden_text argument
+        self.assertEqual([f.rule for f in findings], ["scanner.error"])
+
+    def test_entry_rules_still_apply_to_obfuscated_entries(self):
+        oit = self.entry("a.md", self.OIT)
+        cases = {
+            "outcome failed": [self.entry("a.md", self.OIT, outcome="failed")],
+            "fatal true": [self.entry("a.md", self.OIT, fatal=True)],
+            "fatal missing": [{k: v for k, v in oit.items() if k != "fatal"}],
+            "path empty": [self.entry("", self.OIT)],
+            "path not a string": [self.entry(5, self.OIT)],
+            "other code next to it": [oit, self.entry("b.bin", "opaque_content")],
+            "code other case": [self.entry("a.md", "Obfuscated_Instruction_Text")],
+            "non-dict entry": [oit, "junk"],
+        }
+        for label, ledger in cases.items():
+            with self.subTest(case=label):
+                findings = self.scan(self.partial("clean", ledger), lambda rel: None)
+                self.assertEqual(findings[0].rule, "scanner.error")
+                self.assertNotIn("scanner.obfuscated_text", [f.rule for f in findings])
+
+    def test_r1_only_ledgers_do_not_call_the_check(self):
+        ledger = [self.entry("a.js", "static_parse_limit"), self.entry("SKILL.md", "reference_missing")]
+        findings = self.scan(self.partial("clean", ledger), lambda rel: "must not be called")
+        self.assertEqual(self.checked, [])
+        self.assertEqual([f.rule for f in findings], ["scanner.partial"])
+        self.assertNotIn("hidden-character", findings[0].message)
+
+    def test_real_partial_captures_are_unchanged_with_the_check(self):
+        for fixture in ("binary-blob", "symlink-escape"):
+            with self.subTest(fixture=fixture):
+                findings = self.scan(real_report(fixture), lambda rel: None, exit_code=real_exit_code(fixture))
+                self.assertEqual([(f.rule, f.severity, f.category) for f in findings], REAL_EXPECTED[fixture])
+
+    def test_wrong_version_is_unpinned_only(self):
+        report = self.partial("clean", [self.entry("a.md", self.OIT)])
+        report["metadata"]["skillspector_version"] = "2.13.8"
+        findings = self.scan(report, lambda rel: None)
+        self.assertEqual([f.rule for f in findings], ["scanner.unpinned"])

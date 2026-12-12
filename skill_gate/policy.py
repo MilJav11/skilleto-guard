@@ -17,6 +17,10 @@ installed anyway. Only when EVERY blocking finding is a SkillSpector issue (sour
 `skillspector.<id>`, a content category) of severity HIGH or lower. Never for CRITICAL (owner, 2026-12-12), our own
 structure/source/rule findings, or scanner errors, pins and partial scans. The floors above are unchanged: an override is a
 recorded, per-install exception, not a policy change.
+G4e E2 (owner decision): one more overridable shape, `scanner.obfuscated_text` HIGH (obfuscation, source skillspector).
+The adapter emits it when SkillSpector could not finish its obfuscated-instruction analysis of a file and skill-gate's
+own hidden-character check found nothing; that check does not redo the scanner's analysis, so the owner must read the
+file and decide.
 """
 
 from __future__ import annotations
@@ -54,6 +58,8 @@ _SCANNER_SOURCE = "skillspector"
 _SCANNER_RULE = re.compile(r"skillspector\.[A-Z][A-Z0-9]*(?:-[0-9]+)?")
 # Categories that describe the scan itself or our own checks, never a scanner content issue.
 _NOT_OVERRIDABLE_CATEGORIES = FLOOR_BLOCK_CATEGORIES | {"scanner_partial", "structure"}
+# G4e E2: the adapter's finding for an `obfuscated_instruction_text` partial that passed the hidden-character check.
+OBFUSCATED_TEXT_RULE = "scanner.obfuscated_text"
 
 
 @dataclass(frozen=True)
@@ -226,6 +232,9 @@ def evaluate(findings: list[Finding], policy: dict) -> Verdict:
 
 
 def _overridable(finding: Finding) -> bool:
+    if finding.rule == OBFUSCATED_TEXT_RULE:
+        return (finding.source == _SCANNER_SOURCE and finding.category == "obfuscation"
+                and finding.severity == OVERRIDE_MAX_SEVERITY)
     return (finding.source == _SCANNER_SOURCE
             and _SCANNER_RULE.fullmatch(finding.rule) is not None
             and finding.category not in _NOT_OVERRIDABLE_CATEGORIES

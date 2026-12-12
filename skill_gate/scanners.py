@@ -15,6 +15,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .model import Finding
+from .policy import OBFUSCATED_TEXT_RULE
 from .scanner_map import map_rule
 from .scanner_pin import check_pin, version_from_output
 
@@ -34,6 +35,13 @@ _SEVERITY_MAP = {
 
 # G4d R1 (owner decision): ledger reasons that make a partial scan harmless enough for REVIEW instead of scanner.error.
 PARTIAL_ALLOWED_REASONS = frozenset({"static_parse_limit", "reference_missing"})
+
+# G4e E2 (owner decision): the reason code for a file SkillSpector could not finish obfuscated-text analysis on.
+OBFUSCATED_REASON = "obfuscated_instruction_text"
+
+OBFUSCATED_TEXT_MESSAGE = ("SkillSpector could not fully evaluate possible obfuscated instruction text in this file "
+                           "(marker-removal or separator patterns); skill-gate's hidden-character check found nothing, "
+                           "but it does not re-check that analysis: read the file before any override")
 
 
 @dataclass(frozen=True)
@@ -159,6 +167,41 @@ def _partial_is_allowed(completeness: dict) -> bool:
     return True
 
 
+def _obfuscated_paths(completeness: dict) -> list[tuple[str, object]] | None:
+    """G4e E2: (path, start_line) per distinct obfuscated_instruction_text entry, in report order.
+
+    None unless the RAW ledger_exceptions is a non-empty list of dicts whose reason codes are all in
+    PARTIAL_ALLOWED_REASONS | {OBFUSCATED_REASON}, all outcome "partial", all fatal False, all with a non-empty
+    path, and at least one entry has reason_code == OBFUSCATED_REASON. Like _partial_is_allowed, this fails
+    closed on any malformed entry.
+    """
+    ledger = completeness.get("ledger_exceptions")
+    if not isinstance(ledger, list) or not ledger:
+        return None
+    allowed = PARTIAL_ALLOWED_REASONS | {OBFUSCATED_REASON}
+    flagged: list[tuple[str, object]] = []
+    seen: set[str] = set()
+    for entry in ledger:
+        if not isinstance(entry, dict):
+            return None
+        code = entry.get("reason_code")
+        if not isinstance(code, str) or code not in allowed:
+            return None
+        if entry.get("outcome") != "partial":
+            return None
+        if entry.get("fatal") is not False:
+            return None
+        path = entry.get("path")
+        if not isinstance(path, str) or not path:
+            return None
+        if code == OBFUSCATED_REASON and path not in seen:
+            seen.add(path)
+            flagged.append((path, entry.get("start_line")))
+    if not flagged:
+        return None
+    return flagged
+
+
 def _cap(finding: Finding) -> Finding:
     """A partial-scan issue shown to the owner but never able to decide the verdict."""
     return replace(
@@ -217,7 +260,8 @@ def _parse_report(data, pin: dict) -> tuple[list[Finding], str | None, list[str]
     return findings, version_mismatch, partial_reasons, partial_allowed
 
 
-def run_skillspector(skill_dir, command: str, timeout: int, runner: Runner, workdir, pin: dict, identify: Identify) -> ScanResult:
+def run_skillspector(skill_dir, command: str, timeout: int, runner: Runner, workdir, pin: dict, identify: Identify,
+                    hidden_text: Callable[[str], str | None] | None = None) -> ScanResult:
     # Review fix (Claude): identify first and run exactly the executable whose installation was checked, so the pin
     # cannot describe one binary while another one runs.
     identity = identify(command)
@@ -271,6 +315,35 @@ def run_skillspector(skill_dir, command: str, timeout: int, runner: Runner, work
     if version_mismatch:
         return _unpinned_result(scanner, version_mismatch)
     if partial_reasons is not None:
+        obfuscated = _obfuscated_paths(data["analysis_completeness"])
+        if obfuscated is not None and hidden_text is not None:
+            # G4e E2: skill-gate's own hidden-character check clears every file SkillSpector flagged.
+            problem = None
+            for path, _line in obfuscated:
+                try:
+                    found = hidden_text(path)
+                except Exception as exc:
+                    found = type(exc).__name__
+                # Review fix (Claude): only None clears a file; "", True or any other value is a problem (fail closed).
+                if found is not None:
+                    problem = found if isinstance(found, str) and found else f"{path[:80]}: unexpected check result"
+                    break
+            if problem is not None:
+                message = (_partial_message(partial_reasons) + "; hidden-character check: " + problem)[:400]
+                error = _finding("scanner.error", "CRITICAL", "scanner_error", message)
+                return ScanResult(findings=[error, *[_cap(f) for f in findings]], scanner=scanner)
+            n = len(obfuscated)
+            message = ("partial scan: some files were not fully inspected; partial: " + _partial_suffix(partial_reasons)
+                       + f"; skill-gate's hidden-character check found nothing in {n} flagged file{'' if n == 1 else 's'}")[:400]
+            partial = _finding("scanner.partial", "MEDIUM", "scanner_partial", message)
+            obfuscated_findings = [
+                Finding(rule=OBFUSCATED_TEXT_RULE, severity="HIGH", category="obfuscation",
+                        message=OBFUSCATED_TEXT_MESSAGE, file=path[:200],
+                        line=line if isinstance(line, int) and not isinstance(line, bool) and line >= 1 else None,
+                        source=SCANNER_NAME)
+                for path, line in obfuscated
+            ]
+            return ScanResult(findings=[partial, *obfuscated_findings, *findings], scanner=scanner)
         if partial_allowed:
             # G4d R1: partial only for allowlisted reasons -> REVIEW finding, issues keep full severity.
             message = ("partial scan: some files were not fully inspected; partial: " + _partial_suffix(partial_reasons))[:400]

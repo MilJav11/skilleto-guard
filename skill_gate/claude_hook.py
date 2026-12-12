@@ -25,7 +25,7 @@ SETTINGS_FILES = ("settings.json", "settings.local.json")
 STATE_FILES = ("skill-gate.lock.json", "skills-ledger.md")
 LAUNCHER = "skill-gate"
 FILE_TOOLS = {"Write": "file_path", "Edit": "file_path", "MultiEdit": "file_path", "NotebookEdit": "notebook_path"}
-SENSITIVE = frozenset({"install", "uninstall", "enable"})
+SENSITIVE = frozenset({"install", "uninstall", "enable", "adopt"})  # adopt: G4e, registers a local folder
 SKILL_GATE_READS = frozenset({"check", "list", "audit", "--help", "-h"})
 SKILLS_WRITES = frozenset({"add", "a", "install", "i", "update", "upgrade", "remove", "rm", "r", "experimental_install"})
 READ_ONLY = frozenset({"ls", "cat", "head", "tail", "wc", "stat", "du", "grep", "egrep", "fgrep", "rg", "diff", "cmp",
@@ -40,7 +40,7 @@ _OP_CHARS = set("();<>|&")
 _SEPARATORS = frozenset({";", ";;", "&", "&&", "|", "||", "|&", "(", ")"})
 _SKILL_GATE_RE = re.compile(r"(?<![\w.-])skill[-_]gate(?![\w-])")
 _SKILLS_CLI_RE = re.compile(r"(?<![\w.-])skills(?:@\S*)?\s+(?:" + "|".join(sorted(SKILLS_WRITES)) + r")(?![\w-])")
-_SENSITIVE_WORD_RE = re.compile(r"(?<![\w-])(?:install|uninstall|enable)(?![\w-])")
+_SENSITIVE_WORD_RE = re.compile(r"(?<![\w-])(?:install|uninstall|enable|adopt)(?![\w-])")
 _DOT_DIR = r"\.(?:claude|agents|gemini|opencode|codex)"
 # Case-insensitive: on macOS `.CLAUDE/skills` is the same folder.
 _PROTECTED_TEXT = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (
@@ -254,14 +254,18 @@ def _bash(command, ctx: HookContext) -> dict | None:
             canonical = (tokens is not None and not dynamic and len(tokens) > 1 and tokens[0] == LAUNCHER
                          and tokens[1] in SENSITIVE and not any(_is_op(token) for token in tokens))
             if canonical:
+                # G4e E1: no `$` anywhere, in any quoting. The owner approves the text shown in the prompt; `$T`,
+                # "$P" or '${X}' make that text differ from what runs (or from what the ledger records).
+                if "$" in command:
+                    return _deny(f"skill-gate {tokens[1]} must not contain `$` (no variables): write every value out.")
                 problem, override = _override_problem(tokens)
                 if problem:
                     return _deny(problem)
                 if override:
-                    return _decision("ask", f"skill-gate {tokens[1]} {OVERRIDE_FLAG} installs a skill the gate rated BLOCK: "
+                    return _decision("ask", f"skill-gate {tokens[1]} {OVERRIDE_FLAG} accepts a skill the gate rated BLOCK: "
                                             "the owner must approve it; the reason is recorded in the ledger and the lock.")
                 return _decision("ask", f"skill-gate {tokens[1]} changes skills or their enforcement: the owner must approve it.")
-            return _deny("Run `skill-gate install|uninstall|enable ...` as one plain command: bare `skill-gate`, no path, "
+            return _deny("Run `skill-gate install|uninstall|enable|adopt ...` as one plain command: bare `skill-gate`, no path, "
                          "no wrapper, no `;`, `&&`, `|`, redirect or substitution, so Claude Code asks the owner.")
 
     segments, redirects = _split(tokens) if tokens is not None else ([], [])

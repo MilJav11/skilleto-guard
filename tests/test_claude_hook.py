@@ -340,3 +340,94 @@ class SessionStartTest(HookTestCase):
             code = claude_hook.main(["session-start"], io.StringIO(json.dumps(self.event())), out, err, {"HOME": str(self.home)})
         self.assertEqual(code, 0)
         self.assertIn("boom", json.loads(out.getvalue())["systemMessage"])
+
+
+class DollarHookTest(HookTestCase):
+    """G4e E1: any `$` in a sensitive skill-gate command is denied, in any argument and any quoting. Written by Claude."""
+
+    def test_dollar_anywhere_in_a_sensitive_command_is_denied(self):
+        self.check_all([
+            "skill-gate install owner/repo --skill foo --scope project --token $T",
+            'skill-gate install owner/repo --skill foo --scope project --token "$T"',
+            "skill-gate install owner/repo --skill foo --scope project --token '$T'",
+            "skill-gate install owner/repo --skill foo --scope project --token ${T}",
+            "skill-gate install owner/repo --skill foo --scope project --token $1",
+            "skill-gate install $SRC --skill foo --scope project --token sg1-0",
+            "skill-gate install owner/repo --skill $NAME --scope project --token sg1-0",
+            'skill-gate install owner/repo --skill foo --path "$P" --scope project --token sg1-0',
+            "skill-gate install owner/repo --skill foo --scope $S --token sg1-0",
+            "skill-gate install owner/repo --skill foo --scope project --token sg1-0 --project $HOME/p",
+            "skill-gate install owner/repo --skill foo --scope project --token=sg1-$X",
+            "skill-gate install owner/repo@$SHA --skill foo --scope project --token sg1-0",
+            "skill-gate uninstall $N --scope project",
+            "skill-gate uninstall foo --scope project --project '${PWD}'",
+            "skill-gate enable claude-code --project $HOME",
+            "skill-gate enable claude-code --project \"$PWD\"",
+            "skill-gate adopt $P",
+            "skill-gate adopt .claude/skills/foo --token '$T'",
+            "skill-gate install owner/repo --skill foo --scope project --token sg1-0 --accept-review $",
+            "skill-gate install owner/repo --skill foo --scope project --token sg1-0 --project a$b",
+        ], "deny")
+
+    def test_dollar_denial_names_the_reason(self):
+        out = pre_tool_use({"tool_name": "Bash", "tool_input": {
+            "command": "skill-gate install owner/repo --skill foo --scope project --token $T"}}, self.ctx)
+        self.assertIn("$", out["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_read_only_check_with_dollar_keeps_todays_behaviour(self):
+        self.check_all([
+            "skill-gate check owner/repo --skill $NAME",
+            'skill-gate check "$SRC" --skill foo --path "$P"',
+            "skill-gate list --project $HOME/p",
+        ], None)
+
+    def test_plain_commands_without_dollar_still_ask(self):
+        self.check_all([
+            "skill-gate install owner/repo --skill foo --scope project --token sg1-0123",
+            "skill-gate uninstall foo --scope project",
+            "skill-gate enable claude-code --project .",
+        ], "ask")
+
+
+class AdoptHookTest(HookTestCase):
+    """G4e adopt: `skill-gate adopt <path>` is sensitive like install (owner prompt), canonical form only. Claude."""
+
+    def test_canonical_adopt_asks_the_owner(self):
+        self.check_all([
+            "skill-gate adopt .claude/skills/foo",
+            "skill-gate adopt /tmp/p/.claude/skills/foo --project /tmp/p",
+            "skill-gate adopt ~/.claude/skills/foo",
+            "skill-gate adopt .claude/skills/foo --token sg1-0123 --accept-review",
+            "  skill-gate adopt .agents/skills/foo  ",
+        ], "ask")
+
+    def test_adopt_with_override_asks_with_the_override_message(self):
+        out = pre_tool_use({"tool_name": "Bash", "tool_input": {
+            "command": 'skill-gate adopt .claude/skills/foo --token sg1-0 --override "prose example, read by owner"'}}, self.ctx)
+        spec = out["hookSpecificOutput"]
+        self.assertEqual(spec["permissionDecision"], "ask")
+        self.assertIn("--override", spec["permissionDecisionReason"])
+        self.assertIn("adopt", spec["permissionDecisionReason"])
+
+    def test_adopt_override_rules_apply(self):
+        self.check_all([
+            'skill-gate adopt .claude/skills/foo --token sg1-0 --override "a; b reason here"',
+            'skill-gate adopt .claude/skills/foo --token sg1-0 --overr "plain reason here"',
+            'skill-gate adopt .claude/skills/foo --token sg1-0 --override "one reason ok" --override "two reason ok"',
+        ], "deny")
+
+    def test_other_adopt_forms_are_denied(self):
+        self.check_all([
+            "./bin/skill-gate adopt .claude/skills/foo",
+            "python3.12 -m skill_gate.cli adopt .claude/skills/foo",
+            "sh -c 'skill-gate adopt .claude/skills/foo'",
+            "skill-gate adopt .claude/skills/foo && ls",
+            "skill-gate adopt .claude/skills/foo; echo",
+            "skill-gate adopt $(pwd)/.claude/skills/foo",
+            "skill-gate adopt `pwd`/.claude/skills/foo",
+            "echo y | skill-gate adopt .claude/skills/foo",
+            "skill-gate adopt .claude/skills/foo > /tmp/x",
+        ], "deny")
+
+    def test_adopt_word_elsewhere_is_not_sensitive(self):
+        self.check_all(["skill-gate check owner/adopt-tools --skill x", "skill-gate check owner/repo --skill adopted"], None)

@@ -337,3 +337,66 @@ is security-critical: Claude writes it; wiring in `scanners.py`/`gate.py` by Mis
   the run (DESIGN 10: expected decisions first), cleanup commands, and what to send back (ledger line, lock entry, check output).
 
 Then stop at the G4e checkpoint.
+
+## Status after G4e (2026-12-12, not committed; waiting for the owner's OK)
+
+Owner answers during G4e: E2 reading = "every ledger entry is R1-allowlisted or `obfuscated_instruction_text`"; read-only
+grep of the pinned clone approved; E2 direction changed after the grep (see below); E3 covers untracked and host-managed
+folders and records `skill_name`; untracked folder AT the install target = replacement with backup (not a collision); new
+command `skill-gate adopt <path>` (in place, token for REVIEW/BLOCK).
+
+Done (Claude = security-critical, written by Claude; M = Mistral via `tool/executor.sh`):
+
+- **E1** (Claude, `claude_hook.py`): any `$` in a canonical sensitive command -> deny (all arguments, all quoting).
+  `adopt` is sensitive (SENSITIVE + word regex); the override message says "accepts" instead of "installs".
+- **E2**: grep result (pinned 9af0123): `obfuscated_instruction_text` comes from the declared-marker reconstruction
+  (`security_reconstruction.build_declared_marker_views`, phase `static`) or from inter-character separators
+  (`artifact_integrity`, phase `artifact_interpretation`, with AE6 HIGH). Not about invisible characters, so the owner chose:
+  cleared files -> `scanner.obfuscated_text` HIGH (`obfuscation`, source skillspector) = overridable BLOCK, never REVIEW.
+  - `skill_gate/unicode_check.py` (Claude, new, added to the executor's deny list in `tool/executor.sh`): owner's classes
+    plus review additions: every `Cf`/`Co`/`Cs`, `Cc` except TAB/LF/CR, U+2028/2029, U+034F, Hangul fillers, U+2800,
+    VS1-14 and the VS supplement always, U+FE0E/FE0F only once right after a visible character, noncharacters; BOM only at
+    offset 0. Path: plain relative, lstat on every component, no symlink, regular file, O_NOFOLLOW|O_NONBLOCK, same inode,
+    size cap before and after reading, strict UTF-8.
+  - `policy.py` (Claude): `OBFUSCATED_TEXT_RULE`; `_overridable` accepts exactly that rule, HIGH, obfuscation, skillspector.
+  - `scanners.py` + `gate.py` wiring (M run g4e-e2-a + Claude review fix, 2 lines: only `None` clears a file; `""`/`True`
+    were treated as clean, a fail-open my spec allowed; covered by `test_anything_but_none_from_the_check_is_a_problem`).
+  - Calibration re-run offline: writing-skills now BLOCK, overridable (as predicted); the other 11 unchanged.
+- **E3** (M run g4e-e3-a, no fix): `_name_collision` (lock entries of both scopes + every child of both skill roots of both
+  scopes, SKILL.md read as data with O_NOFOLLOW|O_NONBLOCK, 64 KiB cap; case-insensitive; target excluded); `skill_name` in
+  CheckResult, check JSON and lock entry.
+- **adopt**: `gate.adopt` + `_check_folder` refactor + `make_adopt_token` (domain `skill-gate-adopt-v1`) + `AdoptRefused`
+  (M run g4e-a1-a, no fix); CLI `adopt` (allow_abbrev=False, exit 0/20/30, prints the exact next command) and
+  `Bash(skill-gate adopt *)` in `permissions.ask` (M run g4e-a2-a, no fix). Only `<project>/.claude/skills/<name>` or
+  `~/.claude/skills/<name>`; host-managed, symlinks, already-locked names, `|` in the path refused; tree hash before the
+  copy, of the copy, and after the check must match; lock/ledger `local:<path>@<tree hash>`.
+- **E4** (Claude): SKILL.md BLOCK line as approved; workflow.md `[--path <folder>]` in check/install and when to use it.
+  Sizes: SKILL.md 2664 B, workflow.md 5176 B.
+- **E5**: `docs/G4e-live-test.md`. Expected adopt result grounded by one offline run (temp HOME, `unshare -rn`): REVIEW,
+  EA2 + RP1 MEDIUM in SKILL.md:15-16; second run with token registers it; audit clean.
+  User scope checked read-only (only host-managed `synced`, empty user lock): no collision expected. Step 11 adds
+  deterministic hook probes from the terminal, because Claude may refuse the bypass prompts on its own.
+- Docs: `docs/G2-enforcement.md` hook rule 1 and ask rules updated (adopt, `$`).
+
+Tests: 472 OK, 3 skipped (was 377); `SKILL_GATE_REAL_SCANNER=1` under `unshare -rn` 3/3 OK.
+Mutation checks (copy of the repo, `-B`, no bytecode): 80 distinct mutations applied over hook, predicate, policy,
+scanners wiring, E3, adopt, CLI and settings (one more, `gate-limit`, did not apply in batch 1 after the adopt refactor
+renamed a variable; the harness did not print that; it was rewritten and applied in batch 2, and the harness now prints
+bad mutations). 74 caught; 6 of them only after a new test: read cap, backslash in the path, first problem reported,
+folder-name case (E3), symlinked `.claude` (adopt), copy differs from the folder (adopt). 6 equivalent (redundant layers):
+Cf covers the zero-width list; an empty path part covers an absolute path; fstat covers the S_ISREG check (2 mutations);
+the root match and the `folder == target` check back each other (2 mutations).
+Executor runs in G4e: 4, all exit 0; 3 passed review without a code fix, 1 needed a 2-line Claude fix (E2 fail-open).
+
+Proposed, not done (owner decides):
+- DESIGN.md: add `skill-gate adopt <path> [--project] [--token] [--accept-review] [--override]` to the command table (4),
+  E2 to 4.2 ("an `obfuscated_instruction_text` partial whose files pass skill-gate's hidden-character check is an
+  overridable BLOCK, `scanner.obfuscated_text` HIGH"), `skill_name` and `local:` sources to 4.3.
+- CLAUDE.md executor allowlist line: add `unicode_check` to the Claude-only modules (tool/executor.sh already refuses it).
+
+Not verified:
+- Whether Claude Code uses the frontmatter `name` or the folder name (E3 guards both; still not checked in the docs).
+- `adopt` and the `$` rule in a real Claude Code session (E5 is prepared, not run).
+- The unicode check covers only what the owner cannot see; the scanner's marker-removal analysis is still not redone.
+- `uninstall` of an adopted skill deletes the owner's folder (same as for installed skills; no backup unless one was made).
+- The adopt hint is not shell-quoted: a path with spaces breaks the printed command.

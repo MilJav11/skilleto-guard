@@ -1,6 +1,6 @@
 """Claude Code settings fragment and `enable` (merge into <project>/.claude/settings.json) (G2 M9).
 
-The fragment matches docs/G2-enforcement.md: `permissions.ask` for `skill-gate install|uninstall|enable`,
+The fragment matches docs/G2-enforcement.md: `permissions.ask` for `skill-gate install|uninstall|enable|adopt`,
 `permissions.deny` for skill folders, Claude settings and skill-gate state, and the PreToolUse / SessionStart
 hooks that run bin/skill-gate. `enable` merges the fragment into an existing settings.json without touching
 any other key, keeping a timestamped backup of the previous file.
@@ -36,7 +36,8 @@ def settings_fragment(launcher: str) -> dict:
             ])
     return {
         "permissions": {
-            "ask": ["Bash(skill-gate install *)", "Bash(skill-gate uninstall *)", "Bash(skill-gate enable *)"],
+            "ask": ["Bash(skill-gate install *)", "Bash(skill-gate adopt *)", "Bash(skill-gate uninstall *)",
+                    "Bash(skill-gate enable *)"],
             "deny": deny,
         },
         "hooks": {

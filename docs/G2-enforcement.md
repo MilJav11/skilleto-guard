@@ -6,7 +6,7 @@ Facts used here: `docs/G2-host-capabilities.md`. DESIGN sections 2, 5, 13.
 
 | Layer | What it stops | Why it holds |
 |---|---|---|
-| `permissions.ask` rules for `skill-gate install|uninstall|enable` | the model approving its own install | ask rules prompt in every mode, even `bypassPermissions`, and a hook cannot override them |
+| `permissions.ask` rules for `skill-gate install|uninstall|enable|adopt` (adopt: G4e) | the model approving its own install | ask rules prompt in every mode, even `bypassPermissions`, and a hook cannot override them |
 | `permissions.deny` `Edit(...)` rules for skill folders and skill-gate state | Write/Edit/NotebookEdit and analyzable Bash redirects/`tee` into them | deny rules block in every mode and win over hooks |
 | PreToolUse hook (`onFailure: "block"`) | Bash forms the rules cannot see: full paths, wrappers, `cp`/`mv`/`git clone`/`rm` into skill folders, `npx skills add` | runs on every Bash/file call; a crash blocks |
 | SessionStart hook | anything that got past: `skill-gate audit` result shown to the owner and to Claude | read-only, never blocks the session |
@@ -35,8 +35,9 @@ File tools (`Write`, `Edit`, `MultiEdit`, `NotebookEdit`): target from `file_pat
 checked as written and with symlinks resolved. Protected -> deny. Missing target -> deny.
 
 Bash, in this order:
-1. Mentions skill-gate (`skill-gate`, `skill_gate`, any path to it) with a token `install`, `uninstall` or `enable`:
-   canonical form (one plain command, argv[0] exactly `skill-gate`, no `; & | && ||`, no redirect, no `$(`/backticks, no newline) -> **ask**;
+1. Mentions skill-gate (`skill-gate`, `skill_gate`, any path to it) with a token `install`, `uninstall`, `enable` or `adopt` (G4e):
+   canonical form (one plain command, argv[0] exactly `skill-gate`, no `; & | && ||`, no redirect, no `$(`/backticks, no newline,
+   no `$` anywhere in any quoting (G4e E1), `--override` rules of G4d R5) -> **ask**;
    anything else -> **deny** ("run it as one plain `skill-gate ...` command so Claude Code asks the owner").
 2. A skills-CLI write (`skills add|install|update|remove`, also through `npx`, `bunx`, `pnpx`, `pnpm dlx`, `yarn dlx`, `bun x`) -> deny.
 3. Mentions a protected path (text match, also a `.claude`/`.agents`/... folder together with the word `skills` or `settings`):

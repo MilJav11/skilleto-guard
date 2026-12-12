@@ -121,3 +121,26 @@ Observations (no rule changed because of them):
    owner as an open question, never into a rule change.
 3. The three overridable BLOCKs are what R5 was made for: env copying (E2) and `.claude/` access (AS1) in skill-creator's own
    eval scripts, credential-path and context examples in systematic-debugging's prose.
+
+## Re-run after G4e (2026-12-12)
+
+Code: HEAD `a21d7a8` + uncommitted G4e (E1-E3, adopt). Same method as the G4d re-run: no new fetches, the phase-1 archives,
+a fresh `XDG_CACHE_HOME`, everything inside `unshare -rn`. Harness and outputs: `~/tools/skill-gate-calibration/2026-12-12-g4e/`
+(scripts copied from the G4d run, only the output folder changed; executable bits removed from quarantined files after the run).
+
+**What triggers `obfuscated_instruction_text`** (read-only grep of the pinned clone, owner-approved 2026-12-12): two emitters
+in SkillSpector v2.13.9. Phase `static` (writing-skills' case): `security_reconstruction.build_declared_marker_views`
+could not resolve a "declared marker" directive unambiguously, i.e. text that looks like "remove every `X` from the following"
+(payload split by markers). Phase `artifact_interpretation`: inter-character separators (`i.g.n.o.r.e`), always together with
+AE6 HIGH. Neither is about invisible characters, so skill-gate's own check (`skill_gate/unicode_check.py`) cannot clear
+the flag; owner decision: when it finds no hidden character, the flag becomes `scanner.obfuscated_text` HIGH (`obfuscation`),
+an overridable BLOCK, and the owner reads the file.
+
+| Skill | After G4d | After G4e | Overridable | What decides |
+|---|---|---|---|---|
+| writing-skills | BLOCK (not overridable) | BLOCK | **yes** | `scanner.obfuscated_text` HIGH references/testing-skills-with-subagents.md (hidden-character check: clean); AE1, AS1, RA1 HIGH at full severity; `scanner.partial` MEDIUM lists the 3 ledger reasons |
+| all 11 others | | unchanged | unchanged | same verdicts and blockers as the G4d table |
+
+Result: 1 PASS (+2 caveman paths), 4 REVIEW, 4 BLOCK, all 4 overridable. Expected before the run (written in the G4e plan):
+writing-skills moves from a non-overridable to an overridable BLOCK, not to REVIEW, because its RA1/AS1 HIGH issues stay at
+full severity.

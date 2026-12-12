@@ -7,7 +7,7 @@ from pathlib import Path
 
 from skill_gate import cli, realio
 from skill_gate.model import PolicyError, SourceError
-from tests.helpers import REPO, SHA, materialize, repo_tarball
+from tests.helpers import REPO, SHA, materialize, repo_tarball, skillspector_issue, skillspector_report
 from tests.test_gate import GateTestCase
 
 
@@ -297,3 +297,71 @@ class LauncherTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AdoptCliTest(GateTestCase):
+    """G4e adopt in the CLI: exit 0 on registration, 20 on refusal (JSON check result on stdout and the exact next
+    command on stderr), 30 on errors; flags cannot be abbreviated."""
+
+    def run_cli(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        code = cli.main(list(argv), runtime_factory=lambda: self.runtime(), stdout=out, stderr=err)
+        text = out.getvalue()
+        return code, (json.loads(text) if text.strip() else None), err.getvalue()
+
+    def place(self, fixture):
+        root = self.project / ".claude" / "skills"
+        root.mkdir(parents=True, exist_ok=True)
+        return materialize(fixture, root)
+
+    def test_pass_registers(self):
+        folder = self.place("clean")
+        code, record, err = self.run_cli("adopt", str(folder), "--project", str(self.project))
+        self.assertEqual((code, record["name"], record["source"]), (0, "clean", f"local:{folder}"))
+        self.assertIn(f"adopted clean (PASS) at {folder}", err)
+
+    def test_review_is_refused_with_the_next_command(self):
+        folder = self.place("frontmatter-hooks")
+        code, data, err = self.run_cli("adopt", str(folder), "--project", str(self.project))
+        self.assertEqual((code, data["verdict"]), (20, "REVIEW"))
+        self.assertTrue(data["token"].startswith("sg1-"))
+        self.assertEqual(data["source"], f"local:{folder}")
+        self.assertIn("verdict: REVIEW", err)
+        hint = f"skill-gate adopt {folder} --project {self.project} --token {data['token']} --accept-review"
+        self.assertIn(hint, err)
+        self.assertFalse((self.project / "skill-gate.lock.json").exists())
+        code, record, err = self.run_cli("adopt", str(folder), "--project", str(self.project), "--token", data["token"],
+                                         "--accept-review")
+        self.assertEqual((code, record["verdict"], record["accept_review"]), (0, "REVIEW", True))
+
+    def test_overridable_block_prints_the_override_command(self):
+        folder = self.place("clean")
+        self.scanner.report = skillspector_report([skillspector_issue("E2", "HIGH")])
+        code, data, err = self.run_cli("adopt", str(folder), "--project", str(self.project))
+        self.assertEqual((code, data["verdict"], data["overridable"]), (20, "BLOCK", True))
+        self.assertIn(f"skill-gate adopt {folder} --project {self.project} --token {data['token']} --override \"<reason>\"", err)
+        code, record, err = self.run_cli("adopt", str(folder), "--project", str(self.project), "--token", data["token"],
+                                         "--override", "docs example, reviewed by the owner")
+        self.assertEqual((code, record["override"]["rules"]), (0, ["skillspector.E2"]))
+        self.assertIn("owner override", err)
+
+    def test_block_without_override_shows_reasons_and_no_token(self):
+        folder = self.place("injection")
+        code, data, err = self.run_cli("adopt", str(folder), "--project", str(self.project))
+        self.assertEqual((code, data["verdict"], data["token"]), (20, "BLOCK", None))
+        self.assertIn("no override possible", err)
+        self.assertNotIn("--token", err)
+
+    def test_errors_exit_30(self):
+        outside = materialize("clean", self.tmp / "elsewhere")
+        code, data, err = self.run_cli("adopt", str(outside), "--project", str(self.project))
+        self.assertEqual((code, data), (30, None))
+        self.assertIn(".claude/skills", err)
+
+    def test_flags_cannot_be_abbreviated(self):
+        folder = self.place("clean")
+        for flag in ("--overr", "--tok", "--accept"):
+            with self.subTest(flag=flag):
+                with self.assertRaises(SystemExit) as caught:
+                    self.run_cli("adopt", str(folder), flag, "x")
+                self.assertEqual(caught.exception.code, 2)

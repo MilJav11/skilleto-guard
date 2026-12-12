@@ -31,8 +31,8 @@ One mode, no quick/full split: do the independent part of the task first, search
 ## Using the gate
 
 ```
-skill-gate check owner/repo --skill name
-skill-gate install owner/repo --skill name --scope project --token <token> [--accept-review]
+skill-gate check owner/repo --skill name [--path <folder>]
+skill-gate install owner/repo --skill name [--path <folder>] --scope project --token <token> [--accept-review]
 skill-gate uninstall name --scope project
 skill-gate list
 skill-gate audit
@@ -41,6 +41,8 @@ skill-gate audit
 `check` writes nothing to skill folders. JSON on stdout, summary on stderr. Fields you need: `verdict`, `sha`, `token`, `reasons`, `groups` (findings grouped by category, worst first), `urls`, `quarantine`.
 
 Exit codes of `check`: 0 `PASS`, 10 `REVIEW`, 20 `BLOCK`, 30 the gate itself failed (network, scanner missing, bad source). Code 30 is not a verdict: tell the owner what failed; do not retry through another route.
+
+If the repo holds several folders with that skill name, `check` exits 30 and lists the candidate paths. Pick the one that fits, run `check` again with `--path <folder>` (the repo-relative folder from that list), and give `install` the same `--path`.
 
 `install` re-fetches the pinned commit and refuses if the content differs from what `check` saw (token mismatch). Use `--scope project` unless the owner asks for `user`. Add `--accept-review` only when the owner has read the `REVIEW` findings. A skill on disk is not active in this session: say it is available in a new session, and do not claim otherwise.
 

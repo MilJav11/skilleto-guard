@@ -85,7 +85,7 @@ class ContentTest(unittest.TestCase):
     def test_skill_md_itself_carries_the_core_rules(self):
         # The agent may read only SKILL.md; the rules that matter most must not live only in workflow.md.
         lowered = self.skill.lower()
-        for needle in ["gate a", "gate b", "untrusted data", "at most 6 lines", "never \"safe\"", "block` is never installable"]:
+        for needle in ["gate a", "gate b", "untrusted data", "at most 6 lines", "never \"safe\"", "never suggest `--override`"]:
             with self.subTest(needle=needle):
                 self.assertIn(needle, lowered)
 
@@ -152,3 +152,16 @@ class ScenarioDocTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class G4eWordingTest(unittest.TestCase):
+    """G4e E4: owner-approved wording for BLOCK and the --path step."""
+
+    def test_block_line_and_path_option(self):
+        skill = (REPO / "skills/skilleto-guard/SKILL.md").read_text(encoding="utf-8")
+        workflow = (REPO / "skills/skilleto-guard/references/workflow.md").read_text(encoding="utf-8")
+        self.assertIn("`BLOCK`: never install, never suggest `--override`; only the owner may decide that, from the `check` output.",
+                      skill)
+        self.assertNotIn("is never installable", skill)
+        self.assertIn("skill-gate check owner/repo --skill name [--path <folder>]", workflow)
+        self.assertIn("give `install` the same `--path`", workflow)
