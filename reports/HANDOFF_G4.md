@@ -263,3 +263,77 @@ Not verified after G4d:
 - Older than G4d: the hook still asks (does not deny) for a bare `$VAR` in other arguments of a sensitive command
   (`--path`, `--token`). Proposed default: deny `$` anywhere in a sensitive skill-gate command. Not coded.
 - DESIGN: the command table (section 4) and 4.3 lock fields were also edited (not pre-approved: keep or revert).
+
+## G4d closed (2026-12-12): owner answers
+
+Commit `ae299bb` "Calibrate policy and add owner override (G4d)". Owner answers to the G4d questions:
+1. AE1 HIGH on an allowlisted partial scan: keep (override covers it).
+2. writing-skills: becomes task E2 below.
+3. SKILL.md wording approved as proposed; add `--path` to workflow.md (task E4).
+4. `--override` without `--accept-review`: keep.
+5. All DESIGN.md changes kept, including the command table and the 4.3 lock fields.
+6. Deny `$` anywhere in a sensitive skill-gate command: approved (task E1).
+
+## G4e: next tasks (owner, 2026-12-12), in this order
+
+Usual rules: spec and failing tests first; `claude_hook.py`, `policy.py`, `model.py`, `scanner_map.py`, `scanner_pin.py`
+Claude-only; other modules through `tool/executor.sh`; mutation-check every decision; commit only after the owner's OK.
+
+**E1. Hook: deny `$` anywhere in a sensitive command** (Claude, `claude_hook.py`, security-critical).
+- A canonical `skill-gate install|uninstall|enable ...` whose raw command text contains `$` anywhere (any argument, any
+  quoting: `--token $T`, `--path "$P"`, `'$x'`) -> deny. Today only `$(`/backtick (anywhere) and `$` inside the
+  `--override` value are denied; a bare `$VAR` in other arguments still gets `ask`.
+- Tests: each argument position, single/double quotes, `${X}`, `$1`; read-only `skill-gate check ... $X` is out of scope
+  (not sensitive) and keeps today's behaviour. Mutation-check.
+
+**E2. Own deterministic Unicode check for `obfuscated_instruction_text`** (spec + tests by Claude; the code-point predicate
+is security-critical: Claude writes it; wiring in `scanners.py`/`gate.py` by Mistral).
+- Today a partial scan with reason `obfuscated_instruction_text` is `scanner.error` (BLOCK, not overridable).
+- New: when the incomplete-scan reasons are cleared as below and skill-gate's own check finds, in EVERY file the ledger flags
+  with `obfuscated_instruction_text`, no zero-width characters, no bidi controls, no Unicode tag characters (U+E0000 block)
+  and no private-use characters, treat it like the R1 cases: `scanner.partial` (MEDIUM, REVIEW) and the scanner's issues
+  counted at full severity. Otherwise BLOCK as today.
+- **Interpretation to confirm with the owner before coding**: the owner wrote "the only incomplete-scan reason is
+  obfuscated_instruction_text". writing-skills has three reasons (`reference_missing`, `obfuscated_instruction_text`,
+  `static_parse_limit`), so the literal reading would leave it BLOCK and the re-run would show nothing. Recommended reading:
+  every ledger entry is either an R1-allowlisted entry or an `obfuscated_instruction_text` entry, each entry still
+  `outcome == "partial"`, `fatal is False`, non-empty `path`.
+- Character classes (proposal, Claude reviews): zero-width U+200B-U+200D, U+2060-U+2064, U+FEFF (anywhere except offset 0
+  of the file), U+180E; bidi U+061C, U+200E, U+200F, U+202A-U+202E, U+2066-U+2069; tags U+E0000-U+E007F; private use
+  U+E000-U+F8FF, U+F0000-U+FFFFD, U+100000-U+10FFFD.
+- Fail closed: a flagged path that is absolute, contains `..`, is not a regular file inside the quarantined skill folder
+  (no symlink), is not valid UTF-8, or is larger than `max_file_bytes` -> BLOCK as today. The check reads files as data only.
+- The `scanner.partial` message says the Unicode check cleared the file(s). Tests: synthetic ledgers plus a fixture file
+  with each forbidden class (inert, written by the test; no real secrets); real binary-blob and symlink-escape captures stay
+  unchanged. Re-run the offline calibration for writing-skills (same archives, fresh `XDG_CACHE_HOME`, `unshare -rn`) and
+  add the result to `reports/G4-calibration.md`.
+
+**E3. Name collision guard on install** (spec + tests by Claude, `gate.py` by Mistral).
+- `install` refuses (InstallRefused, exit 20) when the new skill's frontmatter `name` or its folder name (`--skill`) equals
+  the name of another installed skill, unless the install replaces the same lock entry (same name, same scope; the existing
+  backup logic applies). Covers the R6 risk: a frontmatter name that differs from the folder can shadow another skill if
+  the host uses the frontmatter name (unverified).
+- "Installed" = lock entries of both scopes (their folder name and their frontmatter name) and every folder in the skill
+  roots of both scopes (`.claude/skills`, `.agents/skills`; tracked, untracked and host-managed), with the frontmatter
+  `name` of each folder's SKILL.md read as data (unreadable or missing -> folder name only).
+- Record the frontmatter name in the lock entry (new field, e.g. `skill_name`) so later checks need no file reads.
+- Applies to `--override` installs too. Tests: collision by folder, by frontmatter, across scopes, replace-same-entry
+  allowed, untracked folder collision, message names both skills and paths.
+
+**E4. Judgment-layer wording** (Claude, docs; text approved by the owner).
+- SKILL.md line "`BLOCK` is never installable. ..." -> "`BLOCK`: never install, never suggest `--override`; only the owner
+  may decide that, from the `check` output." (rest of the line unchanged).
+- workflow.md: the `check` step and example show `[--path <folder>]` and when to use it (the error lists the candidates).
+- Keep the size targets (`tests/test_skill_text.py`: SKILL.md <= 3.5 kB, workflow.md <= 6 kB) and update its required-rule
+  checks if they quote the old line.
+
+**E5. Live gap-mode test, prepared for the owner** (Claude prepares, the owner runs it; nothing runs from Claude's side).
+- A throwaway project under `/tmp` with skill-gate enabled (`skill-gate enable claude-code --project <dir>`) and the
+  skilleto-guard skill available to the session, plus one realistic task where an existing public skill would help
+  (pick one from the calibration set whose `check` is PASS or REVIEW, e.g. caveman `--path skills/caveman` or grill-me).
+- Decide first how the skilleto-guard skill gets into the project without a SessionStart audit warning (install.sh to user
+  scope, or note that a manual copy will be reported as untracked and why).
+- Deliverable: `docs/G4e-live-test.md` with exact steps, one command per block, the expected decisions written down before
+  the run (DESIGN 10: expected decisions first), cleanup commands, and what to send back (ledger line, lock entry, check output).
+
+Then stop at the G4e checkpoint.
