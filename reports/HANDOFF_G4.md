@@ -121,3 +121,87 @@ c. **Calibration on real trusted skills** (owner picks the skills; network only 
   `scanner_unmapped`, HIGH blocks, MEDIUM reviews). The full AST family has not been enumerated; `scanner_map.py` is unchanged.
 - (c) Calibration: `reports/G4-calibration.md`. 8 of 10 widely used skills BLOCK, none for a real red flag. Recommendations
   there wait for the owner; mapping and policy were not changed.
+
+## G4d: owner decisions after the calibration (2026-12-12) = next tasks
+
+Commit `713bd96` holds tasks a-c. Owner's answers: DESIGN text of (a) approved; read-only grep of the pinned clone approved (done,
+facts below); raw calibration data stored in `~/tools/skill-gate-calibration/2026-12-12/` (README there; untrusted data, never
+execute). Evidence for every task: `reports/G4-calibration.md`. Usual rules: spec + failing tests first; `model.py`, `policy.py`,
+`claude_hook.py`, `scanner_map.py`, `scanner_pin.py` are Claude-only (security-critical); other modules go to Mistral
+(`tool/executor.sh`); commit only after the owner's OK. DESIGN 4.1/4.2 must be updated for R1, R5, R6 (owner approved the decisions;
+show him the text).
+
+### Facts from the read-only grep (`~/tools/skillspector` at `9af01233e8f77a83c230829787e243e56d5c24e7`, clean tree)
+
+All quoted ids in `src/skillspector/**/*.py` compared with `RULE_CATEGORIES`. Missing **issue** ids: `AST1`..`AST10`
+(`nodes/analyzers/behavioral_ast.py`, `_RULE_SEVERITIES`) and `AE7` (`nodes/finalize_inspection_ledger.py:1130`, HIGH,
+"File exceeds the analyzable size limit; trailing content was not inspected"). The other hits are not issue ids: `SSR-1`
+(structured_summaries entry), `ASI02`/`ASI16` (framework tags), `PS0`-`PS4` (shell variable names), `T3` (confusables table), `UTF-8`.
+Every id in our table exists in the source.
+
+| id | Pattern (scanner default severity) | Proposed category |
+|---|---|---|
+| AST1 | exec() (HIGH) | remote_code_execution |
+| AST2 | eval() (HIGH) | remote_code_execution |
+| AST3 | `__import__()` dynamic import (MEDIUM) | remote_code_execution |
+| AST4 | subprocess call (MEDIUM) | privilege (local command, same reasoning as TM in R3) |
+| AST5 | os.system / exec family (HIGH) | remote_code_execution |
+| AST6 | compile() (MEDIUM) | obfuscation |
+| AST7 | dynamic getattr (LOW) | obfuscation |
+| AST8 | exec/eval fed by network or decoded data (CRITICAL) | remote_code_execution |
+| AST9 | reflective getattr to an exec sink (HIGH) | obfuscation |
+| AST10 | insecure deserialization (MEDIUM) | remote_code_execution (like DS1-4) |
+| AE7 | file partially inspected, size limit (HIGH) | obfuscation (like AE1-6) |
+
+Note: AST5 HIGH -> BLOCK will hit skills whose scripts call `os.system`; that is the floor working, R5 is the way out.
+
+### Tasks, in this order
+
+1. **Mapping (Claude, `scanner_map.py`, `model.py`)**: add AST1-10 and AE7 as above. R3: TM1-4 -> `privilege`. R4: AR1-3 -> new
+   category `anti_refusal`; OH1-3 -> new category `output_handling` (both REVIEW-only: not in any block list, HIGH reviews through
+   the MEDIUM threshold). P1-P5 stay `prompt_injection` (BLOCK at HIGH). Update `tests/test_scanner_map.py`, module docstring,
+   and `REAL_EXPECTED` if a capture changes category. No floor in `policy.py` changes; `default.json` unchanged.
+2. **R1 partial scans (Claude spec, `scanners.py` by Mistral; `model.py` category by Claude)**: if `is_complete is False` and the
+   ledger has at least one reason and every `reason_code` is in {`static_parse_limit`, `reference_missing`}: return one finding
+   `scanner.partial` (MEDIUM, new category `scanner_partial`, message = the existing reason list) plus the scanner's issues at full
+   severity (no cap). Any other reason code, an unknown code, or no usable reason -> today's behaviour (`scanner.error` + capped LOW).
+   `scanner_partial` must not be in `FLOOR_BLOCK_CATEGORIES`; MEDIUM -> REVIEW by the threshold floor. Test with the real
+   binary-blob capture (stays BLOCK) and synthetic partial reports; mutation-check both branches.
+3. **R6 (`structure.py`, Mistral)**: frontmatter `name` valid but different from the folder -> `structure.name_mismatch` MEDIUM
+   (REVIEW), message says the skill will be installed under the folder name `--skill`. Invalid or missing `name` stays BLOCK.
+   Check that `structure` is not a floor category for this finding (`policy.py` floors are `scanner_error`, `source`; `structure`
+   CRITICAL findings still block through severity).
+4. **R2 (`source.py`, `cli.py`, `gate.py`, Mistral)**:
+   - member limit: count only members under the selected skill folder (keep 2000 there); separate whole-archive cap 50000 members
+     (constant in `source.py`); the 50 MB download cap stays. Over the whole-archive cap -> `SourceError` "repository archive has N
+     entries, more than skill-gate reads (50000); pick a smaller source" (exit 30, not a verdict).
+   - `--path <repo-relative folder>` on `check` and `install`: select exactly `<top>/<path>/SKILL.md`; the last path part must equal
+     `--skill`; reject `..`, absolute paths, empty parts. Without `--path` and with several matches: `SourceError` listing the
+     candidate paths (max 10) and the hint to use `--path`. Store the path in the lock (`skill_path` already exists).
+     The hook needs no change (`--path` keeps the command plain); add a hook test that proves it.
+5. **R5 owner override (policy part by Claude, CLI/gate/ledger wiring by Mistral)**:
+   - `skill-gate install <src> --skill <n> --scope <s> --token <t> --override "<reason>"` installs a BLOCK only if EVERY blocking
+     finding has `source == "skillspector"` and a rule `skillspector.<id>` (a scanner issue). Anything else blocking makes the
+     override impossible: `structure.*` (symlink escape, binary, name), `source.*`, `rule.*` (incl. hooks that fetch from the
+     network), `scanner.error`, `scanner.unpinned`. The function deciding "overridable" lives in `policy.py` (Claude) and returns
+     the list of non-overridable reasons.
+   - reason: required, 10-300 printable characters, stripped; it is recorded verbatim in the ledger line (`note=override: ...`) and in
+     the lock entry (`"override": {"reason", "user", "at", "rules": [...]}`), verdict stays `BLOCK` in the lock.
+   - binding: the token already binds name, SHA and tree hash; the override is given per install and never stored for reuse, so a
+     different SHA needs a new check and a new override. Test it (install with an old token after the SHA moved is refused).
+   - host: install stays behind `permissions.ask`; the hook already treats `skill-gate install ... --override "text"` as canonical
+     (`ask`) when the reason has no `$`, backticks or shell operators; a reason with them is denied (fail closed). Add hook tests.
+   - Open question for the owner before coding: may CRITICAL scanner findings (e.g. YR1-4 malware signatures, AST8) be overridden?
+     Recommended default: no (only HIGH and below).
+6. **Usability (`gate.py`, `cli.py`, Mistral)**:
+   - collapse findings with the same (rule, file, severity, category, source) into one, keeping the first line, message suffixed
+     " (+N more in this file)"; collapse before `evaluate`, so verdicts do not change (test that).
+   - stderr summary: per category the count and the most severe finding, categories most severe first, all categories (not 3).
+   - BLOCK: no token unless overridable; if overridable print the exact `--override "<reason>"` hint; if not, print the
+     non-overridable reasons.
+7. **Re-run the calibration offline** (no new fetches): `~/tools/skill-gate-calibration/2026-12-12/scripts/check.py` with the archives
+   in `dl/`, a NEW `XDG_CACHE_HOME`, under `unshare -rn`; the same 10 skills plus caveman with `--path skills/caveman` (and
+   `plugins/caveman/skills/caveman` for comparison). Store outputs under `~/tools/skill-gate-calibration/<date>-g4d/`, add a
+   "Re-run after G4d" section to `reports/G4-calibration.md`. Target: most trusted skills PASS or REVIEW without override;
+   every remaining BLOCK explained (rule, file, line) and overridable. A BLOCK that is not overridable on a trusted skill goes to
+   the owner, never into a rule change.
