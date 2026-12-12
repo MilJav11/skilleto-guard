@@ -1,49 +1,51 @@
 #!/bin/sh
-# Skilleto installer and updater for macOS, Linux, WSL and Git Bash.
+# skill-gate-fork-installer v1
+# (the fork's own installer; the tests refuse to run any script without the exact marker line above)
+# skill-gate installer and updater for macOS, Linux, WSL and Git Bash.
 #
-#   curl -fsSL https://raw.githubusercontent.com/sgtkingo/Skilleto/main/install.sh | sh
+# skill-gate is the deterministic gate that is the only path writing into
+# skill folders: pin, quarantine, scan, policy, ledger, install, uninstall,
+# audit, plus host enforcement (Claude Code hooks and permission rules).
 #
-# Installs the skill for the current user, so that every project can use it,
-# or with SKILLETO_SCOPE=project into the current directory only. Needs curl
-# (or wget), tar and sha256sum (or shasum); no npm. Updates only on request
-# and never replaces a locally changed skill without SKILLETO_FORCE=1, which
-# keeps a backup.
+# How to use it: download install.sh from a release tag of the repository,
+# read it, then run:
 #
-#   SKILLETO_HOST    claude (default), codex or both
-#   SKILLETO_SCOPE   global (default, your home directory) or project
-#   SKILLETO_UPDATE  1 updates an existing install; check only reports
-#   SKILLETO_FORCE   1 replaces a changed or untracked install after a backup
-#   SKILLETO_REF     branch, tag or commit to install (default: main); 0.4.0 or later
-#   SKILLETO_SOURCE  local checkout or skill directory, instead of downloading
+#   sh install.sh
+#
+# It installs the runtime into ~/.local/share/skill-gate/ and links
+# ~/.local/bin/skill-gate to it. Needs python3.12, curl (or wget), tar and
+# sha256sum (or shasum). Updates only on request and never replaces a locally
+# changed install without SKILL_GATE_FORCE=1, which keeps a backup.
+#
+#   SKILL_GATE_SOURCE   local checkout to install from, instead of downloading
+#   SKILL_GATE_COMMIT   commit to download (full 40-character SHA); overrides
+#                       the commit pinned in this file
+#   SKILL_GATE_UPDATE   1 updates an existing install; check only reports
+#   SKILL_GATE_FORCE    1 replaces a changed install after a backup
 set -eu
 
-repo="sgtkingo/Skilleto"
-ref="${SKILLETO_REF:-main}"
-manifest=".skilleto-sha256"
+repo="MilJav11/skilleto-guard"
+tag="unreleased"
+commit=""
+manifest=".skill-gate-sha256"
 
-fail() { echo "skilleto: $*" >&2; exit 1; }
-say() { echo "skilleto: $*"; }
+fail() { echo "skill-gate: $*" >&2; exit 1; }
+say() { echo "skill-gate: $*"; }
 
-case "${SKILLETO_SCOPE:-global}" in
-  project) base="." ;;
-  global) base="${HOME:?HOME is not set}" ;;
-  *) fail "SKILLETO_SCOPE must be project or global" ;;
-esac
-case "${SKILLETO_HOST:-claude}" in
-  claude) roots=".claude" ;;
-  codex) roots=".agents" ;;
-  both) roots=".claude .agents" ;;
-  *) fail "SKILLETO_HOST must be claude, codex or both" ;;
-esac
-case "${SKILLETO_UPDATE:-}" in
+case "${SKILL_GATE_UPDATE:-}" in
   "" | 0) mode=install ;;
   1) mode=update ;;
   check) mode=check ;;
-  *) fail "SKILLETO_UPDATE must be 1 or check" ;;
+  *) fail "SKILL_GATE_UPDATE must be 0, 1 or check" ;;
 esac
 force=""
-if [ "${SKILLETO_FORCE:-}" = 1 ]; then force=1; fi
+if [ "${SKILL_GATE_FORCE:-}" = 1 ]; then force=1; fi
 
+# 1. Requirements.
+if ! command -v python3.12 >/dev/null 2>&1 ||
+   ! python3.12 -c 'import sys; sys.exit(sys.version_info < (3, 12))'; then
+  fail "python3.12 (Python 3.12 or newer) is required on PATH"
+fi
 if command -v sha256sum >/dev/null 2>&1; then
   sha() { sha256sum "$1" | cut -d' ' -f1; }
 elif command -v shasum >/dev/null 2>&1; then
@@ -52,14 +54,22 @@ else
   fail "sha256sum or shasum is required"
 fi
 
-# "<sha256>  <relative path>" for every file of a skill directory. Whole lines
-# are sorted bytewise, as install.ps1 does, so manifests compare across tools.
-listing() {
-  (cd "$1" && find . -type f ! -name "$manifest" | sed 's|^\./||' |
-    while IFS= read -r file; do printf '%s  %s\n' "$(sha "$file")" "$file"; done) | LC_ALL=C sort
+# 2. Targets.
+if [ -n "${XDG_DATA_HOME:-}" ]; then data_home="$XDG_DATA_HOME"; else data_home="$HOME/.local/share"; fi
+runtime="$data_home/skill-gate"
+link="$HOME/.local/bin/skill-gate"
+
+# The managed files, relative to the source root and to the runtime.
+managed() {
+  printf '%s\n' bin/skill-gate policy/default.json LICENSE
+  for f in skill_gate/*.py; do printf '%s\n' "$f"; done
 }
-version() {
-  sed -n 's/^  version: *"\{0,1\}\([^"]*\)"\{0,1\} *$/\1/p' "$1/SKILL.md" 2>/dev/null | head -n 1
+# "<sha256>  <relative path>" for every managed file that exists. Whole lines
+# are sorted bytewise, so manifests compare across tools.
+listing() {
+  (cd "$1" && managed | while IFS= read -r file; do
+     if [ -f "$file" ]; then printf '%s  %s\n' "$(sha "$file")" "$file"; fi
+   done) | LC_ALL=C sort
 }
 # Files that differ between two listings, one per line, prefixed by the change.
 describe() {
@@ -74,147 +84,154 @@ describe() {
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-# 1. Check every target before downloading or changing anything.
-for root in $roots; do
-  target="$base/$root/skills/skilleto"
-  key="$(echo "$root" | tr -d .)"
-  if [ -L "$target" ]; then
-    fail "$target is a link; update it with the tool that created it."
-  elif [ ! -e "$target" ]; then
-    continue
-  elif [ "$mode" = install ]; then
-    fail "$target already exists. To update it, run again with SKILLETO_UPDATE=1."
-  fi
-  listing "$target" >"$tmp/current-$key"
-  if [ ! -f "$target/$manifest" ]; then
-    # Decided after the download: a copy identical to the new version is safe.
-    untracked="${untracked:-} $root"
-    continue
-  elif LC_ALL=C sort "$target/$manifest" | cmp -s - "$tmp/current-$key"; then
-    continue
-  else
-    reason="it was changed after installation:"
-    LC_ALL=C sort "$target/$manifest" >"$tmp/recorded-$key"
-    reason="$reason
-$(describe "$tmp/recorded-$key" "$tmp/current-$key")"
-  fi
-  if [ -n "$force" ]; then
-    say "$target: $reason"
-    say "SKILLETO_FORCE=1 is set: it will be replaced after a backup."
-  elif [ "$mode" = check ]; then
-    say "$target: $reason"
-  else
-    fail "$target is not updated because $reason
-To replace it anyway, after a backup, run again with SKILLETO_FORCE=1."
-  fi
-done
-
-# 2. Get the new version.
-if [ -n "${SKILLETO_SOURCE:-}" ]; then
-  for candidate in "$SKILLETO_SOURCE/skills/skilleto" "$SKILLETO_SOURCE"; do
-    if [ -f "$candidate/SKILL.md" ]; then source="$candidate"; break; fi
-  done
-  [ -n "${source:-}" ] || fail "no skill found in $SKILLETO_SOURCE"
-  origin="$SKILLETO_SOURCE"
+# 3. Validate everything before downloading or changing anything.
+if [ -n "${SKILL_GATE_SOURCE:-}" ]; then
+  source="$SKILL_GATE_SOURCE"
 else
-  url="https://codeload.github.com/$repo/tar.gz/$ref"
+  if [ -n "${SKILL_GATE_COMMIT:-}" ]; then
+    case "$SKILL_GATE_COMMIT" in
+      *[!0-9a-f]*) fail "SKILL_GATE_COMMIT must be a full 40-character commit SHA" ;;
+    esac
+    [ "${#SKILL_GATE_COMMIT}" -eq 40 ] || fail "SKILL_GATE_COMMIT must be a full 40-character commit SHA"
+    commit="$SKILL_GATE_COMMIT"
+  fi
+  [ -n "$commit" ] || fail "no release is pinned in this install.sh; use a release's install.sh or SKILL_GATE_SOURCE=<checkout>"
+  url="https://codeload.github.com/$repo/tar.gz/$commit"
   if command -v curl >/dev/null 2>&1; then
-    download() { curl -fsSL "$url" -o "$tmp/skilleto.tar.gz"; }
+    curl -fsSL --proto =https "$url" -o "$tmp/skill-gate.tar.gz" || fail "cannot download '$commit' from github.com/$repo"
   elif command -v wget >/dev/null 2>&1; then
-    download() { wget -q "$url" -O "$tmp/skilleto.tar.gz"; }
+    wget -q "$url" -O "$tmp/skill-gate.tar.gz" || fail "cannot download '$commit' from github.com/$repo"
   else
     fail "curl or wget is required"
   fi
-  download || fail "cannot download '$ref' from github.com/$repo"
   mkdir "$tmp/archive"
-  tar -xzf "$tmp/skilleto.tar.gz" -C "$tmp/archive"
+  tar -xzf "$tmp/skill-gate.tar.gz" -C "$tmp/archive"
   source=""
-  for top in "$tmp/archive"/*/; do
-    if [ -f "${top}skills/skilleto/SKILL.md" ]; then source="${top}skills/skilleto"; break; fi
-  done
-  [ -n "$source" ] || fail "the archive for '$ref' does not contain skills/skilleto.
-Versions before 0.4.0 keep it in POC/; install them with the installer from that version:
-  curl -fsSL https://raw.githubusercontent.com/$repo/$ref/POC/install.sh | SKILLETO_REF=$ref sh"
-  origin="github.com/$repo at $ref"
+  for top in "$tmp/archive"/*/; do source="${top%/}"; break; done
+  [ -n "$source" ] || fail "the archive for '$commit' is empty"
 fi
-listing "$source" >"$tmp/new"
-# An empty listing means a broken find or checksum tool, not an empty skill.
-grep -q '  SKILL.md$' "$tmp/new" || fail "cannot list the skill's files; check that find and sha256sum work"
-new="$(version "$source")"
-new="${new:-unknown}"
-
-for root in ${untracked:-}; do
-  target="$base/$root/skills/skilleto"
-  key="$(echo "$root" | tr -d .)"
-  if cmp -s "$tmp/current-$key" "$tmp/new"; then continue; fi
-  reason="it has no install manifest and differs from the new version, so local changes cannot be ruled out"
-  if [ -n "$force" ]; then
-    say "$target: $reason"
-    say "SKILLETO_FORCE=1 is set: it will be replaced after a backup."
-  elif [ "$mode" = check ]; then
-    say "$target: $reason"
-  else
-    fail "$target is not updated because $reason.
-To replace it anyway, after a backup, run again with SKILLETO_FORCE=1."
-  fi
+for required in bin/skill-gate skill_gate/__init__.py policy/default.json; do
+  [ -f "$source/$required" ] || fail "$source does not look like a skilleto-guard checkout: $required is missing"
 done
+listing "$source" >"$tmp/new"
+grep -q '  bin/skill-gate$' "$tmp/new" || fail "cannot list the source's files; check that find and sha256sum work"
 
-install_to() {
-  mkdir -p "$(dirname "$1")" && cp -R "$source" "$1" && cp "$tmp/new" "$1/$manifest"
+if [ -e "$link" ] || [ -L "$link" ]; then
+  if [ "$(readlink "$link" 2>/dev/null || true)" != "$runtime/bin/skill-gate" ] && [ -z "$force" ]; then
+    fail "$link already exists and is not a symlink to $runtime/bin/skill-gate"
+  fi
+fi
+
+installed=0
+if [ -f "$runtime/$manifest" ]; then
+  installed=1
+  if [ "$mode" = install ]; then
+    fail "$runtime already installed. To update it, run again with SKILL_GATE_UPDATE=1."
+  fi
+  listing "$runtime" >"$tmp/current"
+  LC_ALL=C sort "$runtime/$manifest" >"$tmp/recorded"
+  if LC_ALL=C sort "$tmp/recorded" | cmp -s - "$tmp/current"; then
+    if cmp -s "$tmp/current" "$tmp/new"; then
+      say "$runtime is up to date."
+      exit 0
+    fi
+  elif [ -z "$force" ]; then
+    reason="it was changed after installation:
+$(describe "$tmp/recorded" "$tmp/current")"
+    if [ "$mode" = check ]; then
+      say "$runtime: $reason"
+      exit 0
+    fi
+    fail "$runtime is not updated because $reason
+To replace it anyway, after a backup, run again with SKILL_GATE_FORCE=1."
+  fi
+fi
+if [ "$mode" = check ]; then
+  if [ "$installed" = 1 ]; then
+    say "$runtime: an update is available; run again with SKILL_GATE_UPDATE=1."
+  else
+    say "$runtime: not installed; a new version is available."
+  fi
+  exit 0
+fi
+
+# 4. Install or update, with a backup of the current files.
+new_backup() {
+  b="$runtime/runtime-backups/$(date -u +%Y%m%dT%H%M%SZ)"
+  n=1
+  while [ -e "$b" ]; do
+    b="$runtime/runtime-backups/$(date -u +%Y%m%dT%H%M%SZ)-$n"
+    n=$((n + 1))
+  done
+  mkdir -p "$b"
+  printf '%s' "$b"
+}
+copy_managed() {
+  dst="$1"
+  (cd "$source" && managed | while IFS= read -r file; do
+     mkdir -p "$dst/$(dirname "$file")"
+     cp "$file" "$dst/$file"
+     if [ "$file" = bin/skill-gate ]; then chmod 755 "$dst/$file"; else chmod 644 "$dst/$file"; fi
+   done) && listing "$dst" >"$dst/$manifest"
+}
+restore_backup() {
+  (cd "$1" && find . -type f | sed 's|^\./||' | while IFS= read -r file; do
+     mkdir -p "$runtime/$(dirname "$file")"
+     mv "$1/$file" "$runtime/$file"
+   done)
 }
 
-# 3. Install or update each target.
-changed=""
-for root in $roots; do
-  target="$base/$root/skills/skilleto"
-  key="$(echo "$root" | tr -d .)"
-  if [ ! -e "$target" ]; then
-    if [ "$mode" = check ]; then
-      say "$target: not installed; version $new is available."
-    else
-      install_to "$target" || fail "installation into $target failed"
-      changed=1
-      say "installed version $new into $target"
-    fi
-    continue
+backup=""
+if [ "$installed" = 1 ]; then
+  backup="$(new_backup)"
+  if [ -n "$force" ]; then
+    # Everything in the runtime except the lock, the ledger, the backups and
+    # the manifest goes into the backup, so planted files disappear too.
+    (cd "$runtime" && find . -type f \
+       ! -name skill-gate.lock.json ! -name skills-ledger.md ! -name "$manifest" \
+       ! -path "./runtime-backups/*" | sed 's|^\./||' | while IFS= read -r file; do
+       mkdir -p "$backup/$(dirname "$file")"
+       mv "$file" "$backup/$file"
+     done)
+  else
+    (cd "$runtime" && managed | while IFS= read -r file; do
+       if [ -f "$file" ]; then
+         mkdir -p "$backup/$(dirname "$file")"
+         mv "$file" "$backup/$file"
+       fi
+     done)
+    mv "$runtime/$manifest" "$backup/$manifest"
   fi
-  old="$(version "$target")"
-  if cmp -s "$tmp/current-$key" "$tmp/new"; then
-    if [ ! -f "$target/$manifest" ] && [ "$mode" != check ]; then
-      cp "$tmp/new" "$target/$manifest"
-      say "$target is up to date (version ${old:-unknown}); its checksums are now recorded."
-    else
-      say "$target is up to date (version ${old:-unknown})."
-    fi
-    continue
+  if ! copy_managed "$runtime"; then
+    restore_backup "$backup"
+    fail "update of $runtime failed; the previous version was restored from $backup"
   fi
-  say "$target: version ${old:-unknown} -> $new from $origin"
-  describe "$tmp/current-$key" "$tmp/new"
-  if [ "$mode" = check ]; then continue; fi
-  backup="$base/$root/skilleto-backups/$(date +%Y%m%d-%H%M%S)"
-  suffix=1
-  while [ -e "$backup/skilleto" ]; do
-    suffix=$((suffix + 1))
-    backup="$base/$root/skilleto-backups/$(date +%Y%m%d-%H%M%S)-$suffix"
-  done
-  mkdir -p "$backup"
-  mv "$target" "$backup/skilleto"
-  if ! install_to "$target"; then
-    rm -rf "$target"
-    mv "$backup/skilleto" "$target"
-    fail "update of $target failed; the previous version was restored."
-  fi
-  say "updated $target; the previous version is in $backup/skilleto"
-  changed=1
-done
-
-# Two copies of the same skill can shadow each other.
-if [ "$base" = . ]; then other="$HOME"; else other="."; fi
-for root in $roots; do
-  if [ -e "$other/$root/skills/skilleto" ] && [ "$(cd "$other" && pwd)" != "$(cd "$base" && pwd)" ]; then
-    say "note: $other/$root/skills/skilleto also exists; the agent may use either copy."
-  fi
-done
-if [ -n "$changed" ]; then
-  say "start a new agent session, then say: Use Skilleto."
+  say "updated $runtime; the previous version is in $backup"
+else
+  mkdir -p "$runtime"
+  copy_managed "$runtime" || fail "installation into $runtime failed"
+  say "installed skill-gate into $runtime"
 fi
+
+mkdir -p "$(dirname "$link")"
+link_ok=""
+if [ -e "$link" ] || [ -L "$link" ]; then
+  if [ "$(readlink "$link" 2>/dev/null || true)" = "$runtime/bin/skill-gate" ]; then
+    link_ok=1
+  else
+    [ -n "$force" ] || fail "$link already exists and is not a symlink to $runtime/bin/skill-gate"
+    [ -n "$backup" ] || backup="$(new_backup)"
+    mv "$link" "$backup/link"
+    say "moved the previous $link into $backup/link"
+  fi
+fi
+if [ -z "$link_ok" ]; then
+  ln -s "$runtime/bin/skill-gate" "$link"
+  say "linked $link -> $runtime/bin/skill-gate"
+fi
+
+case ":$PATH:" in
+  *":$HOME/.local/bin:"*) ;;
+  *) say "note: $HOME/.local/bin is not on PATH; add it to use skill-gate directly." ;;
+esac
+say "next: in each project to protect, run: skill-gate enable claude-code --project <dir>"

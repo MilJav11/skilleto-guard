@@ -1,6 +1,7 @@
 """G2 M10: the fork's own install.sh (not upstream's).
 
-Runs only with a temporary HOME and SKILL_GATE_SOURCE=<this checkout>; never downloads anything.
+Owner exception in CLAUDE.md: only with HOME set to a fresh temporary directory, only from the local checkout as source, with no network
+access and no downloads. `curl` and `wget` are replaced by stubs that record any call and fail; every run asserts they were never called.
 """
 
 import json
@@ -9,12 +10,30 @@ import re
 import shutil
 import subprocess
 import unittest
+from pathlib import Path
 
 from tests.helpers import REPO, TempDirTest
 
 INSTALL = REPO / "install.sh"
-# CLAUDE.md forbids running `install.sh`; whether that covers the fork's rewrite is the owner's call (G2 report).
-ENABLED = os.environ.get("SKILL_GATE_TEST_INSTALL_SH") == "1"
+FORK_MARKER = "# skill-gate-fork-installer v1"
+UPSTREAM_REPO = "sgtkingo/Skilleto"
+
+
+def require_fork_installer(path, expected=None):
+    """Refuse to run anything that is not this fork's install.sh (owner rule, G2b).
+
+    The CLAUDE.md exception covers only this repo's own install.sh. Upstream's script downloads from the network, so a
+    wrong file under test must stop the test before any subprocess starts.
+    """
+    path = Path(path)
+    expected = Path(expected) if expected is not None else REPO / "install.sh"
+    if path.resolve() != expected.resolve():
+        raise AssertionError(f"refusing to run {path}: only {expected} may be run by these tests")
+    lines = path.read_text(encoding="utf-8").splitlines()
+    if FORK_MARKER not in lines[:5]:
+        raise AssertionError(f"refusing to run {path}: fork marker {FORK_MARKER!r} missing from the first lines")
+    if UPSTREAM_REPO in "\n".join(lines):
+        raise AssertionError(f"refusing to run {path}: it refers to the upstream repository {UPSTREAM_REPO}")
 
 
 def managed_files():
@@ -23,7 +42,6 @@ def managed_files():
     return files
 
 
-@unittest.skipUnless(ENABLED, "set SKILL_GATE_TEST_INSTALL_SH=1 (owner's OK needed) to run the fork's install.sh")
 class InstallShTestCase(TempDirTest):
     def setUp(self):
         super().setUp()
@@ -31,19 +49,101 @@ class InstallShTestCase(TempDirTest):
         self.home.mkdir()
         self.runtime = self.home / ".local" / "share" / "skill-gate"
         self.link = self.home / ".local" / "bin" / "skill-gate"
+        self.stubs = self.tmp / "stubs"
+        self.stubs.mkdir()
+        self.network_log = self.tmp / "network-calls.log"
+        for name in ("curl", "wget"):
+            stub = self.stubs / name
+            stub.write_text(f'#!/bin/sh\necho "{name} $*" >> "{self.network_log}"\nexit 1\n')
+            stub.chmod(0o755)
 
     def run_install(self, extra=None, source=True, path=None):
-        env = {"HOME": str(self.home), "PATH": path or os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C"}
+        env = {"HOME": str(self.home), "LANG": "C",
+               "PATH": str(self.stubs) + ":" + (path or os.environ.get("PATH", "/usr/bin:/bin"))}
         if source:
             env["SKILL_GATE_SOURCE"] = str(REPO)
         env.update(extra or {})
+        require_fork_installer(INSTALL)  # before any subprocess
         result = subprocess.run(["sh", str(INSTALL)], env=env, cwd=self.tmp, capture_output=True, text=True, timeout=120)
         result.output = result.stdout + result.stderr
+        self.assertFalse(self.network_log.exists(), "install.sh tried to download: " +
+                         (self.network_log.read_text() if self.network_log.exists() else ""))
         return result
 
     def installed_files(self, root=None):
         root = root or self.runtime
         return {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file() or p.is_symlink()} - {".skill-gate-sha256"}
+
+
+class ForkGuardTest(TempDirTest):
+    """The guard that keeps these tests from running upstream's install.sh."""
+
+    def test_real_installer_is_accepted(self):
+        require_fork_installer(INSTALL)
+
+    def test_script_without_marker_is_refused(self):
+        upstream_like = self.tmp / "install.sh"
+        upstream_like.write_text('#!/bin/sh\n# Skilleto installer\nrepo="sgtkingo/Skilleto"\ncurl -fsSL "$url" -o x\n')
+        with self.assertRaises(AssertionError):
+            require_fork_installer(upstream_like)
+
+    def test_other_path_with_marker_is_refused(self):
+        copy = self.tmp / "install.sh"
+        copy.write_text(INSTALL.read_text())
+        with self.assertRaises(AssertionError):
+            require_fork_installer(copy)
+
+    def test_marker_must_be_near_the_top(self):
+        late = self.tmp / "install.sh"
+        late.write_text("#!/bin/sh\n" + "# x\n" * 10 + FORK_MARKER + "\n")
+        with self.assertRaises(AssertionError) as caught:
+            require_fork_installer(late, expected=late)
+        self.assertIn("marker", str(caught.exception))
+
+    def test_marker_must_be_the_exact_line(self):
+        for line in ["# skill-gate-fork-installer v1 (extra)", "# skill-gate-fork-installer v2", "skill-gate-fork-installer v1"]:
+            with self.subTest(line=line):
+                script = self.tmp / "install.sh"
+                script.write_text(f"#!/bin/sh\n{line}\n")
+                with self.assertRaises(AssertionError) as caught:
+                    require_fork_installer(script, expected=script)
+                self.assertIn("marker", str(caught.exception))
+
+    def test_upstream_repo_reference_is_refused_even_with_marker(self):
+        script = self.tmp / "install.sh"
+        script.write_text(f'#!/bin/sh\n{FORK_MARKER}\nrepo="{UPSTREAM_REPO}"\n')
+        with self.assertRaises(AssertionError) as caught:
+            require_fork_installer(script, expected=script)
+        self.assertIn("upstream", str(caught.exception))
+
+    def test_a_marked_script_at_the_expected_path_is_accepted(self):
+        script = self.tmp / "install.sh"
+        script.write_text(f"#!/bin/sh\n{FORK_MARKER}\n")
+        require_fork_installer(script, expected=script)
+
+    def test_no_test_runs_the_script_without_the_guard(self):
+        source = Path(__file__).read_text()
+        self.assertEqual(source.count("subprocess.run([\"sh\", str(INSTALL)]"), 1)
+        run_at = source.index("subprocess.run([\"sh\", str(INSTALL)]")
+        self.assertIn("require_fork_installer(INSTALL)", source[run_at - 200:run_at])
+
+    def test_run_install_refuses_when_marker_is_missing(self):
+        # Simulated: point the module's INSTALL at an upstream-like file; the run must fail before any subprocess.
+        import tests.test_install_sh as me
+        fake = self.tmp / "install.sh"
+        fake.write_text('#!/bin/sh\ncurl -fsSL https://example.invalid/x\n')
+        case = InstallShTestCase("run_install")
+        original = me.INSTALL
+        me.INSTALL = fake
+        try:
+            case.setUp()
+            with self.assertRaises(AssertionError):
+                case.run_install()
+        finally:
+            me.INSTALL = original
+            case.doCleanups()
+            case.tearDown()
+        self.assertFalse(case.network_log.exists())
 
 
 class FreshInstallTest(InstallShTestCase):
@@ -81,6 +181,15 @@ class FreshInstallTest(InstallShTestCase):
         self.assertEqual(result.returncode, 1, result.output)
         self.assertIn(str(self.link), result.output)
         self.assertEqual(self.link.read_text(), "#!/bin/sh\necho mine\n")
+
+    def test_force_replaces_a_foreign_launcher_and_keeps_it(self):
+        self.link.parent.mkdir(parents=True)
+        self.link.write_text("#!/bin/sh\necho mine\n")
+        result = self.run_install({"SKILL_GATE_FORCE": "1"})
+        self.assertEqual(result.returncode, 0, result.output)
+        self.assertEqual(os.readlink(self.link), str(self.runtime / "bin" / "skill-gate"))
+        kept = [p for p in (self.runtime / "runtime-backups").rglob("link")]
+        self.assertEqual([p.read_text() for p in kept], ["#!/bin/sh\necho mine\n"])
 
     def test_bad_source_is_refused(self):
         empty = self.tmp / "empty"
@@ -139,6 +248,24 @@ class UpdateTest(InstallShTestCase):
         self.assertEqual(result.returncode, 0, result.output)
         self.assertIn("up to date", result.output)
         self.assertEqual(self.backups(), [])
+
+    def test_check_reports_an_available_update(self):
+        # Simulate an older, unmodified install: change a file and record it in the manifest.
+        self.policy.write_text(self.policy.read_text() + " ")
+        manifest = self.runtime / ".skill-gate-sha256"
+        lines = [line for line in manifest.read_text().splitlines() if not line.endswith("  policy/default.json")]
+        import hashlib
+        lines.append(hashlib.sha256(self.policy.read_bytes()).hexdigest() + "  policy/default.json")
+        manifest.write_text("\n".join(sorted(lines)) + "\n")
+        before = self.policy.read_text()
+        result = self.run_install({"SKILL_GATE_UPDATE": "check"})
+        self.assertEqual(result.returncode, 0, result.output)
+        self.assertIn("update is available", result.output)
+        self.assertNotIn("not installed", result.output)
+        self.assertEqual(self.policy.read_text(), before)
+        updated = self.run_install({"SKILL_GATE_UPDATE": "1"})
+        self.assertEqual(updated.returncode, 0, updated.output)
+        self.assertEqual(self.policy.read_text(), (REPO / "policy" / "default.json").read_text())
 
     def test_local_change_blocks_update_until_forced(self):
         self.policy.write_text(self.policy.read_text().replace('"MEDIUM"', '"HIGH"', 1))

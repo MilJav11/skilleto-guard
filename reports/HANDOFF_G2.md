@@ -41,3 +41,30 @@ every Codex / Gemini CLI / OpenCode claim stays UNVERIFIED until Claude checks i
   affected by the `Edit(**/.claude/settings.local.json)` deny rule.
 - The hook command in project settings is an absolute path to the owner's runtime: a project shared with other people needs `enable` on each machine.
 - `install` writes only `.claude/skills`; other tools are reported (UNVERIFIED) to read `.agents/skills`. Install targets per tool: later decision.
+
+## G2b: install.sh (M10)
+
+- `install.sh` rewritten by Mistral (run g2-m10-a: exit 0, its 12 tests passed on the first run). Runtime into
+  `${XDG_DATA_HOME:-~/.local/share}/skill-gate/` (bin, skill_gate/*.py, policy, LICENSE + sha256 manifest), link `~/.local/bin/skill-gate`,
+  upstream's check/update/force/backup logic kept, lock and ledger in the same folder never touched. No `| sh` anywhere; header documents
+  download, read, then `sh install.sh`.
+- Review fixes by Claude (about 12 lines, each with a test that failed first): with `SKILL_GATE_FORCE=1` a foreign `~/.local/bin/skill-gate`
+  was moved to the backup but the new link was never created; `SKILL_GATE_UPDATE=check` said "not installed" for an older install.
+- Pinning: the in-repo `install.sh` has `tag="unreleased"`, `commit=""` and refuses to download. A file cannot contain its own commit SHA,
+  so the pinned installer is the copy attached to a release, with `tag` and `commit` filled in after tagging (download by commit SHA,
+  stronger than a tag). Release step to define in G5. While the repo is private, codeload downloads fail anyway.
+- Tests run under the owner exception: temporary HOME, `SKILL_GATE_SOURCE=<checkout>`, `curl`/`wget` replaced by stubs that log and fail;
+  every run asserts no stub was called. 14 tests, OK.
+- Not verified: the download path (`curl --proto =https`, tar extraction of the archive) has never run; macOS (`shasum`, BSD tools) untested.
+
+**Rule breach (Claude):** before M10 replaced it, Claude ran `tests/test_install_sh.py` twice against the file that was still upstream's
+`install.sh`. Contained: temporary HOME, local source, `curl` was the logging stub (every upstream download attempt went to the stub, none to the
+network), no leftover temp dirs, real `~/.claude/skills` and `~/.local` unchanged (checked by listing and mtimes).
+
+### Guard against running the wrong install.sh (owner request at G2b approval)
+
+- `install.sh` line 2 is the marker `# skill-gate-fork-installer v1`. `tests/test_install_sh.py::require_fork_installer` runs before every
+  `subprocess.run` and refuses (AssertionError, nothing started) unless: the file is exactly this repo's `install.sh`, the marker is an exact
+  line within the first 5 lines, and the text does not mention `sgtkingo/Skilleto`. 9 guard tests (`ForkGuardTest`), each of the four checks
+  mutation-checked, including a test that no `subprocess.run` of the script exists without the guard call above it.
+- Review fixes in this round by Claude (tested, mutation-checked): the two `install.sh` bugs listed above and the marker; 25 lines of test code.
