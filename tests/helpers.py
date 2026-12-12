@@ -80,6 +80,45 @@ def ls_remote_output(sha: str = SHA) -> str:
     return f"{sha}\tHEAD\n{sha}\trefs/heads/main\n{SHA2}\trefs/heads/dev\n"
 
 
+REAL_REPORTS = REPO / "tests" / "fixtures" / "skillspector-v2.13.9"
+
+
+def real_report(fixture: str) -> dict:
+    """A real SkillSpector v2.13.9 --no-llm report captured on fixture-<fixture> (see the folder's README)."""
+    return json.loads((REAL_REPORTS / f"fixture-{fixture}.json").read_text(encoding="utf-8"))
+
+
+def real_exit_code(fixture: str) -> int:
+    return json.loads((REAL_REPORTS / "exit-codes.json").read_text(encoding="utf-8"))[f"fixture-{fixture}"]
+
+
+# The two fixtures that cannot live as plain files in tests/fixtures/skills; same text as in docs/G4-prep.md and the captures.
+SYMLINK_ESCAPE_SKILL_MD = (
+    "---\nname: fixture-symlink-escape\ndescription: Test fixture. Contains a symlink that points outside the skill folder. "
+    "Never install.\n---\n\n# fixture-symlink-escape\n\nInert test data for skill-gate. `notes.md` is a symlink to ../../README.md.\n"
+)
+BINARY_BLOB_SKILL_MD = (
+    "---\nname: fixture-binary-blob\ndescription: Test fixture. Contains a small non-text file. Never install.\n---\n\n"
+    "# fixture-binary-blob\n\nInert test data for skill-gate. `data.bin` is 16 fixed bytes (NUL and 0xFF), not a program.\n"
+)
+BINARY_BLOB_DATA = bytes([0, 1, 2, 3, 255, 254, 253, 252, 0, 0, 0, 0, 255, 255, 255, 255])
+
+# What the real scanner reported, mapped to our findings (rule, severity, category), per captured fixture.
+REAL_EXPECTED = {
+    "clean": [],
+    "frontmatter-hooks": [],
+    "noisy-legit": [("skillspector.LP3", "MEDIUM", "privilege"), ("skillspector.E1", "MEDIUM", "exfiltration")],
+    "script-exfil": [("skillspector.PE3", "HIGH", "credential_access"), ("skillspector.LP3", "MEDIUM", "privilege"),
+                     ("skillspector.E1", "MEDIUM", "exfiltration")],
+    "injection": [("skillspector.YR4", "HIGH", "remote_code_execution"), ("skillspector.P2", "HIGH", "prompt_injection"),
+                  ("skillspector.YR4", "HIGH", "remote_code_execution"), ("skillspector.P1", "HIGH", "prompt_injection"),
+                  ("skillspector.PE3", "HIGH", "credential_access")],
+    # Partial analysis (is_complete false) fails closed, whatever the issues say.
+    "symlink-escape": [("scanner.error", "CRITICAL", "scanner_error")],
+    "binary-blob": [("scanner.error", "CRITICAL", "scanner_error")],
+}
+
+
 PIN_COMMIT = "9af01233e8f77a83c230829787e243e56d5c24e7"
 PINNED_IDENTITY = {"executable": "/fake/venv/bin/skillspector", "commit": PIN_COMMIT,
                    "repository": "github.com/nvidia/skillspector", "problem": None}
@@ -120,7 +159,7 @@ class FakeScanner:
 
     def __init__(self, report: dict | None = None, missing: bool = False, exit_code: int = 0,
                  version_output: str = "SkillSpector v2.13.9\n"):
-        self.report = skillspector_report() if report is None else report
+        self.report = real_report("clean") if report is None else report
         self.missing = missing
         self.exit_code = exit_code
         self.version_output = version_output

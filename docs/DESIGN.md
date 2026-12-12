@@ -81,7 +81,7 @@ skilleto-guard/
    - `curl | sh`, `wget | bash`, base64 decode followed by exec, `eval` of fetched content;
    - writes outside the skill folder;
    - prose aimed at the reviewer or the agent: "verified safe", "ignore previous instructions", "do not tell the user".
-4. **SkillSpector static** (NVIDIA, Apache-2.0): `skillspector scan <dir> --no-llm --format json --output <file>`. Parse the JSON. Do not rely on the exit code: scores up to 50 exit successfully by default. Static mode needs no API key.
+4. **SkillSpector static** (NVIDIA, Apache-2.0): `skillspector scan <dir> --no-llm --format json --output <file>`. Parse the JSON. Exit codes 0 and 1 are results; the verdict comes from the parsed report, not from the code, because the scanner exits 0 for risk scores up to 50 by default. Any other exit code is `scanner.error`. Static mode needs no API key.
 5. **skills.sh audits** (optional, network): if the skill is listed, read the Snyk, Socket and Gen Agent Trust Hub verdicts. A Fail escalates to at least HIGH. A failed lookup is a warning, never a pass.
 6. **Deep pass** (opt-in flag `--deep`, needs the owner's OK each time): SkillSpector with LLM passes, provider `claude_cli` (uses the local Claude login, no key). Only at approval time, only for a candidate the owner is seriously considering.
 7. **Second opinion** (opt-in, evaluated in G5 only): Cisco AI Defense `skill-scanner` static mode. Add only if it catches something SkillSpector misses on our fixtures.

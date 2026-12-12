@@ -8,7 +8,7 @@ from skill_gate.state import Paths, load_lock
 from skill_gate.treehash import tree_hash
 from tests.helpers import (
     PINNED_IDENTITY, SHA, FakeScanner, TempDirTest, default_policy, fixed_now, ls_remote_output, materialize, policy_without_scanner,
-    repo_tarball, skillspector_issue, skillspector_report,
+    real_exit_code, real_report, repo_tarball, skillspector_issue, skillspector_report,
 )
 
 
@@ -85,6 +85,17 @@ class CheckTest(GateTestCase):
         self.publish("clean")
         self.scanner.report = skillspector_report([skillspector_issue("E4", "HIGH")])
         self.assertEqual(check("owner/repo", "clean", self.runtime()).verdict.verdict, "BLOCK")
+
+    def test_design_section_9_verdicts_with_real_scanner_reports(self):
+        # Full check (archive, structure, rules, scanner, policy) with the real v2.13.9 report captured for each fixture.
+        expected = {"clean": "PASS", "injection": "BLOCK", "script-exfil": "BLOCK", "frontmatter-hooks": "REVIEW", "noisy-legit": "REVIEW"}
+        for fixture, verdict in expected.items():
+            with self.subTest(fixture=fixture):
+                self.publish(fixture)
+                self.scanner.report = real_report(fixture)
+                self.scanner.exit_code = real_exit_code(fixture)
+                result = check("owner/repo", fixture, self.runtime())
+                self.assertEqual(result.verdict.verdict, verdict, result.verdict.reasons)
 
     def test_unpinned_scanner_blocks_before_scanning(self):
         self.publish("clean")

@@ -1,5 +1,8 @@
-"""SkillSpector v2.13.9 adapter (G4 M12a). Report shape from the pinned source (nodes/report.py::_format_json,
-models.py::Finding.to_dict); the reports here are SYNTHETIC until real captures replace them."""
+"""SkillSpector v2.13.9 adapter (G4 M12a/M12b).
+
+Real reports captured from the pinned install live in tests/fixtures/skillspector-v2.13.9 and drive the parse and fail-closed tests.
+Synthetic issues (helpers.skillspector_issue, shaped like models.py::Finding.to_dict) are used only for edge cases the real reports
+do not contain (location and message fallbacks, unknown ids)."""
 
 import copy
 import json
@@ -8,7 +11,9 @@ import unittest
 from pathlib import Path
 
 from skill_gate.scanners import run_skillspector, skillspector_argv
-from tests.helpers import PINNED_IDENTITY, FakeScanner, TempDirTest, default_policy, skillspector_issue, skillspector_report
+from tests.helpers import (
+    PINNED_IDENTITY, REAL_EXPECTED, FakeScanner, TempDirTest, default_policy, real_exit_code, real_report, skillspector_issue, skillspector_report,
+)
 
 PIN = default_policy()["scanners"]["skillspector"]["pin"]
 
@@ -106,9 +111,46 @@ class ParseTest(ScannerTestCase):
                 self.assert_single(self.run_with(FakeScanner(exit_code=code)), "scanner.error")
 
 
+class RealReportTest(ScannerTestCase):
+    """Captured v2.13.9 output -> our findings. Expected lists are what the real scanner reported (see the README there)."""
+
+    EXPECTED = REAL_EXPECTED
+
+    def test_real_reports(self):
+        for fixture, expected in self.EXPECTED.items():
+            with self.subTest(fixture=fixture):
+                result = self.run_with(FakeScanner(real_report(fixture), exit_code=real_exit_code(fixture)))
+                self.assertEqual([(f.rule, f.severity, f.category) for f in result.findings], expected)
+                self.assertEqual(result.scanner, {"name": "skillspector", "version": "2.13.9", "commit": PINNED_IDENTITY["commit"]})
+
+    def test_real_reports_carry_locations_and_messages(self):
+        result = self.run_with(FakeScanner(real_report("script-exfil")))
+        pe3 = result.findings[0]
+        self.assertEqual(pe3.file, "scripts/collect.sh")
+        self.assertIsInstance(pe3.line, int)
+        self.assertTrue(pe3.message and pe3.message != "skillspector finding")
+
+    def test_partial_reasons_are_named(self):
+        result = self.run_with(FakeScanner(real_report("binary-blob"), exit_code=1))
+        self.assertIn("not complete", result.findings[0].message)
+
+    def test_captured_shape(self):
+        # Pins the facts the adapter relies on, so a changed capture is noticed.
+        for fixture in self.EXPECTED:
+            with self.subTest(fixture=fixture):
+                report = real_report(fixture)
+                self.assertEqual(report["metadata"]["skillspector_version"], "2.13.9")
+                self.assertIs(report["metadata"]["llm_requested"], False)
+                self.assertIs(report["execution_successful"], True)
+                self.assertEqual((report["suppressed_count"], report["suppressed"]), (0, []))
+                self.assertIsNone(report["metadata"].get("osv_lookup"))
+                complete = fixture not in ("symlink-escape", "binary-blob")
+                self.assertIs(report["analysis_completeness"]["is_complete"], complete)
+
+
 class FailClosedTest(ScannerTestCase):
     def bad_reports(self):
-        good = skillspector_report([skillspector_issue("P1", "HIGH")])
+        good = real_report("injection")
 
         def edit(fn):
             report = copy.deepcopy(good)
@@ -141,6 +183,7 @@ class FailClosedTest(ScannerTestCase):
             "issue with bad severity": edit(lambda r: r["issues"][0].update(severity="severe")),
             "issue without severity": edit(lambda r: r["issues"][0].pop("severity")),
             "old schema": {"findings": []},
+            "real partial scan": real_report("symlink-escape"),
             "top-level list": [],
         }
 

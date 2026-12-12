@@ -1,0 +1,9 @@
+{
+  "fixture-binary-blob": 1,
+  "fixture-clean": 0,
+  "fixture-frontmatter-hooks": 0,
+  "fixture-injection": 1,
+  "fixture-noisy-legit": 0,
+  "fixture-script-exfil": 0,
+  "fixture-symlink-escape": 0
+}
