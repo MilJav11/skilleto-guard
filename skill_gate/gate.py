@@ -267,9 +267,14 @@ def list_installed(scope: str, rt: Runtime, project) -> list[dict]:
     return [lock["skills"][name] for name in sorted(lock["skills"])]
 
 
-def audit(scopes, rt: Runtime, project) -> list[dict]:
+def audit_report(scopes, rt: Runtime, project) -> dict:
     project_path = Path(project).resolve()
+    # Review fix (Claude): a malformed policy section must not crash audit; it just exempts nothing.
+    section = (getattr(rt, "policy", None) or {}).get("audit")
+    names = section.get("host_managed") if isinstance(section, dict) else None
+    names = names if isinstance(names, list) else []
     problems: list[dict] = []
+    host_managed: list[dict] = []
     for scope in scopes:
         lock = load_lock(rt.paths.lock_file(scope, project_path))
         tracked = {entry.get("path") for entry in lock["skills"].values()}
@@ -277,7 +282,13 @@ def audit(scopes, rt: Runtime, project) -> list[dict]:
             if not root.is_dir():
                 continue
             for child in sorted(root.iterdir()):
-                if (child.is_dir() or child.is_symlink()) and str(child) not in tracked:
+                if scope == "user" and not child.is_symlink() and child.is_dir() and child.name in names:
+                    try:
+                        entries = len(list(child.iterdir()))
+                    except OSError:
+                        entries = 0
+                    host_managed.append({"scope": scope, "name": child.name, "path": str(child), "entries": entries})
+                elif (child.is_dir() or child.is_symlink()) and str(child) not in tracked:
                     problems.append({"kind": "untracked", "scope": scope, "name": child.name, "path": str(child)})
         for name, entry in lock["skills"].items():
             if not isinstance(entry.get("path"), str) or not isinstance(entry.get("tree_hash"), str):
@@ -287,4 +298,8 @@ def audit(scopes, rt: Runtime, project) -> list[dict]:
                 problems.append({"kind": "missing", "scope": scope, "name": name, "path": entry["path"]})
             elif tree_hash(path) != entry["tree_hash"]:
                 problems.append({"kind": "drifted", "scope": scope, "name": name, "path": entry["path"]})
-    return problems
+    return {"problems": problems, "host_managed": host_managed}
+
+
+def audit(scopes, rt: Runtime, project) -> list[dict]:
+    return audit_report(scopes, rt, project)["problems"]

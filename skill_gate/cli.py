@@ -20,7 +20,7 @@ from . import realio
 from .claude_settings import enable as settings_enable
 from .claude_settings import preview as settings_preview
 from .gate import InstallRefused, Runtime
-from .gate import audit as gate_audit
+from .gate import audit_report as gate_audit_report
 from .gate import check as gate_check
 from .gate import install as gate_install
 from .gate import list_installed, uninstall as gate_uninstall
@@ -169,16 +169,27 @@ def _cmd_list(args, rt, stdout, stderr) -> int:
 
 
 def _cmd_audit(args, rt, stdout, stderr) -> int:
-    problems = gate_audit(_scopes(args.scope), rt, args.project)
+    report = gate_audit_report(_scopes(args.scope), rt, args.project)
+    problems = report["problems"]
+    host_managed = report["host_managed"]
+
+    def host_line(entry: dict) -> str:
+        return _safe(f"skill-gate audit: host-managed (not gate-controlled) {entry['scope']} {entry['name']} "
+                     f"{entry['path']} ({entry['entries']} entries)")
+
     if problems:
-        _emit({"problems": problems}, stdout)
+        _emit({"problems": problems, "host_managed": host_managed}, stdout)
         for problem in problems:
             print(_safe(f"skill-gate audit: {problem['kind']} {problem['scope']} {problem['name']} {problem['path']}"),
                   file=stderr)
+        for entry in host_managed:
+            print(host_line(entry), file=stderr)
         return 1
     if not args.quiet:
-        _emit({"problems": []}, stdout)
+        _emit({"problems": [], "host_managed": host_managed}, stdout)
         print("no problems", file=stderr)
+        for entry in host_managed:
+            print(host_line(entry), file=stderr)
     return 0
 
 
