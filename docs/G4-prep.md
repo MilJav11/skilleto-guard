@@ -87,7 +87,10 @@ rm ~/.local/bin/skillspector && rm -rf ~/tools/skillspector
 
 That fails closed, but no PASS or REVIEW result can be observed. This is a G1 defect: the adapter and the 3 flag-gated real-scanner tests were written against an assumed schema.
 
-**Category mapping.** Rule-id prefixes would map like this:
+**Superseded (2026-12-12, M12):** the mapping sketch and task proposal below were replaced by `skill_gate/scanner_map.py`
+(exact ids, no prefixes; ids without a counterpart are `scanner_unmapped`, never `other`) and `reports/HANDOFF_G4.md`.
+
+**Category mapping (original sketch).** Rule-id prefixes would map like this:
 
 | Prefix | Our category |
 |---|---|

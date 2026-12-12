@@ -80,12 +80,50 @@ def ls_remote_output(sha: str = SHA) -> str:
     return f"{sha}\tHEAD\n{sha}\trefs/heads/main\n{SHA2}\trefs/heads/dev\n"
 
 
-class FakeScanner:
-    """Stands in for SkillSpector: writes a JSON report to the --output path (last argv item)."""
+PIN_COMMIT = "9af01233e8f77a83c230829787e243e56d5c24e7"
+PINNED_IDENTITY = {"executable": "/fake/venv/bin/skillspector", "commit": PIN_COMMIT,
+                   "repository": "github.com/nvidia/skillspector", "problem": None}
 
-    def __init__(self, report: dict | None = None, missing: bool = False):
-        self.report = {"findings": []} if report is None else report
+
+def skillspector_issue(rule_id, severity, file="SKILL.md", line=1, explanation="explained", **extra):
+    """One `issues[]` entry shaped like SkillSpector v2.13.9 `Finding.to_dict()` (models.py at the pinned commit).
+
+    SYNTHETIC: built from the source, not captured from a real run. Replace with real captures (G4 M12 step 4).
+    """
+    entry = {
+        "id": rule_id, "finding_id": f"{rule_id}-0", "category": "Security", "pattern": "pattern", "severity": severity,
+        "confidence": 0.9, "location": {"file": file, "start_line": line, "end_line": line}, "finding": "matched text",
+        "explanation": explanation, "remediation": "fix it", "code_snippet": "snippet", "intent": None, "tags": [],
+        "evidence": {}, "match_fingerprint": "sha256:" + "0" * 64, "occurrences": [], "surface": "instructions",
+    }
+    entry.update(extra)
+    return entry
+
+
+def skillspector_report(issues=(), **top):
+    """A `--format json --no-llm` report shaped like SkillSpector v2.13.9 `nodes/report.py::_format_json`. SYNTHETIC."""
+    report = {
+        "skill": {"name": "fixture", "source": "/q/skill", "scanned_at": "2026-12-12T10:00:00+00:00"},
+        "risk_assessment": {"score": 0, "severity": "LOW", "recommendation": "SAFE", "max_issue_severity": "NONE"},
+        "components": [], "structured_summaries": [], "issues": list(issues), "suppressed_count": 0, "suppressed": [],
+        "metadata": {"has_executable_scripts": False, "skillspector_version": "2.13.9", "llm_requested": False,
+                     "llm_available": False, "meta_analysis_applied": False, "inference_usage": []},
+        "execution_successful": True,
+        "analysis_completeness": {"is_complete": True, "execution_successful": True, "status": "complete"},
+    }
+    report.update(top)
+    return report
+
+
+class FakeScanner:
+    """Stands in for SkillSpector v2.13.9: writes a JSON report to the --output path (last argv item)."""
+
+    def __init__(self, report: dict | None = None, missing: bool = False, exit_code: int = 0,
+                 version_output: str = "SkillSpector v2.13.9\n"):
+        self.report = skillspector_report() if report is None else report
         self.missing = missing
+        self.exit_code = exit_code
+        self.version_output = version_output
         self.calls: list[list[str]] = []
 
     def __call__(self, argv: list[str], timeout: int) -> tuple[int, str, str]:
@@ -93,9 +131,9 @@ class FakeScanner:
         if self.missing:
             raise FileNotFoundError(argv[0])
         if argv[1:] == ["--version"]:
-            return 0, "skillspector 9.9.9-fake\n", ""
+            return 0, self.version_output, ""
         Path(argv[-1]).write_text(json.dumps(self.report), encoding="utf-8")
-        return 0, "", ""
+        return self.exit_code, "", ""
 
 
 class TempDirTest(unittest.TestCase):

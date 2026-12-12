@@ -24,6 +24,7 @@ CATEGORIES = (
     "structure",
     "source",
     "scanner_error",
+    "scanner_unmapped",
     "other",
 )
 

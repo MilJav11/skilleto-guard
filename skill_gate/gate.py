@@ -15,6 +15,7 @@ from pathlib import Path
 
 from .model import Finding, GateError, LockError, UnsafeArchiveError, validate_skill_name
 from .policy import Verdict, evaluate
+from . import scanner_pin
 from .rules import scan_rules
 from .scanners import run_skillspector
 from .source import fetch_skill, parse_source, resolve_sha
@@ -36,6 +37,7 @@ class Runtime:
     scanner_runner: Callable[[list[str], int], tuple[int, str, str]]
     now: Callable[[], datetime]
     user: str
+    scanner_identity: Callable[[str], dict] = scanner_pin.identify
 
 
 @dataclass
@@ -146,7 +148,8 @@ def check(source_text: str, name: str, rt: Runtime) -> CheckResult:
             if workdir.exists():
                 shutil.rmtree(workdir)
             workdir.mkdir(parents=True)
-            result = run_skillspector(quarantine, spector["command"], spector["timeout_seconds"], rt.scanner_runner, workdir)
+            result = run_skillspector(quarantine, spector["command"], spector["timeout_seconds"], rt.scanner_runner, workdir,
+                                     spector["pin"], rt.scanner_identity)
             findings.extend(result.findings)
             scanners = [result.scanner]
 

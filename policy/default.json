@@ -7,7 +7,8 @@
       "credential_access",
       "remote_code_execution",
       "obfuscation",
-      "prompt_injection"
+      "prompt_injection",
+      "scanner_unmapped"
     ],
     "categories": ["scanner_error", "source"]
   },
@@ -26,7 +27,12 @@
     "skillspector": {
       "required": true,
       "command": "skillspector",
-      "timeout_seconds": 300
+      "timeout_seconds": 300,
+      "pin": {
+        "version": "2.13.9",
+        "commit": "9af01233e8f77a83c230829787e243e56d5c24e7",
+        "repository": "github.com/NVIDIA/SkillSpector"
+      }
     }
   },
   "disabled_rules": [],

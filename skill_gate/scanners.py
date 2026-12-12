@@ -1,6 +1,7 @@
-"""Adapter for the SkillSpector external scanner (DESIGN M4).
+"""Adapter for the SkillSpector external scanner (G4 M12a, report schema v2.13.9).
 
-Every side effect is injected through ``runner`` so unit tests need no scanner binary.
+Every side effect is injected through ``runner`` and ``identify`` so unit tests
+need no scanner binary and no installation metadata.
 """
 
 from __future__ import annotations
@@ -11,8 +12,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .model import Finding
+from .scanner_map import map_rule
+from .scanner_pin import check_pin, version_from_output
 
 Runner = Callable[[list[str], int], tuple[int, str, str]]
+Identify = Callable[[str], dict]
 
 SCANNER_NAME = "skillspector"
 OUTPUT_NAME = "skillspector.json"
@@ -25,21 +29,6 @@ _SEVERITY_MAP = {
     "critical": "CRITICAL",
 }
 
-# Substring of the lower-cased category -> our category. Order matters.
-_CATEGORY_MAP = (
-    ("exfil", "exfiltration"),
-    ("credential", "credential_access"),
-    ("secret", "credential_access"),
-    ("exec", "remote_code_execution"),
-    ("rce", "remote_code_execution"),
-    ("command", "remote_code_execution"),
-    ("code_execution", "remote_code_execution"),
-    ("obfusc", "obfuscation"),
-    ("inject", "prompt_injection"),
-    ("network", "network"),
-    ("hook", "hooks"),
-)
-
 
 @dataclass(frozen=True)
 class ScanResult:
@@ -51,97 +40,151 @@ def skillspector_argv(command: str, skill_dir, out_file) -> list[str]:
     return [command, "scan", str(skill_dir), "--no-llm", "--format", "json", "--output", str(out_file)]
 
 
-def _error_result(version: str, message: str) -> ScanResult:
-    finding = Finding(
-        rule="scanner.error",
-        severity="CRITICAL",
-        category="scanner_error",
+def _scanner_dict(version, identity: dict | None) -> dict:
+    identity = identity if isinstance(identity, dict) else {}
+    return {
+        "name": SCANNER_NAME,
+        "version": version or "unknown",
+        "commit": identity.get("commit") or "unknown",
+    }
+
+
+def _finding(rule: str, severity: str, category: str, message: str, file=None, line=None) -> Finding:
+    return Finding(rule=rule, severity=severity, category=category, message=message, file=file, line=line, source=SCANNER_NAME)
+
+
+def _error_result(scanner: dict, message: str) -> ScanResult:
+    return ScanResult(findings=[_finding("scanner.error", "CRITICAL", "scanner_error", message)], scanner=scanner)
+
+
+def _unpinned_result(scanner: dict, message: str) -> ScanResult:
+    return ScanResult(findings=[_finding("scanner.unpinned", "CRITICAL", "scanner_error", message)], scanner=scanner)
+
+
+def _issue_finding(item: dict) -> Finding:
+    rule_id = item["id"]
+    severity = _SEVERITY_MAP[item["severity"].lower()]
+    message = None
+    for key in ("explanation", "finding"):
+        value = item.get(key)
+        if isinstance(value, str) and value:
+            message = value
+            break
+    if message is None:
+        message = "skillspector finding"
+    file = None
+    line = None
+    location = item.get("location")
+    if isinstance(location, dict):
+        raw_file = location.get("file")
+        if isinstance(raw_file, str) and raw_file:
+            file = raw_file
+        raw_line = location.get("start_line")
+        if isinstance(raw_line, int) and not isinstance(raw_line, bool) and raw_line >= 1:
+            line = raw_line
+    return Finding(
+        rule=f"{SCANNER_NAME}.{rule_id}",
+        severity=severity,
+        category=map_rule(rule_id),
         message=message,
+        file=file,
+        line=line,
         source=SCANNER_NAME,
     )
-    return ScanResult(findings=[finding], scanner={"name": SCANNER_NAME, "version": version or "unknown"})
 
 
-def _category(raw) -> str:
-    text = raw.lower() if isinstance(raw, str) else ""
-    for needle, category in _CATEGORY_MAP:
-        if needle in text:
-            return category
-    return "other"
+def _parse_report(data, pin: dict) -> tuple[list[Finding], str | None]:
+    """Validates the v2.13.9 report. Returns (findings, version_mismatch_message).
 
-
-def _parse_findings(data) -> list[Finding]:
-    """Raises ValueError on any schema violation."""
-    if not isinstance(data, dict) or not isinstance(data.get("findings"), list):
-        raise ValueError("report is not an object with a findings list")
+    Raises ValueError on any schema violation.
+    """
+    if not isinstance(data, dict):
+        raise ValueError("top level is not an object")
+    if data.get("execution_successful") is not True:
+        raise ValueError("execution_successful is not true")
+    completeness = data.get("analysis_completeness")
+    if not isinstance(completeness, dict) or completeness.get("is_complete") is not True:
+        raise ValueError("analysis is not complete")
+    metadata = data.get("metadata")
+    if not isinstance(metadata, dict) or metadata.get("llm_requested") is not False:
+        raise ValueError("metadata is missing or an LLM was requested")
+    version_mismatch = None
+    report_version = metadata.get("skillspector_version")
+    if report_version != pin["version"]:
+        version_mismatch = f"report version {report_version} is not the pinned {pin['version']}"
+    suppressed_count = data.get("suppressed_count")
+    if not isinstance(suppressed_count, int) or isinstance(suppressed_count, bool) or suppressed_count != 0:
+        raise ValueError("suppressed_count is not 0")
+    if data.get("suppressed") != []:
+        raise ValueError("suppressed is not empty")
+    issues = data.get("issues")
+    if not isinstance(issues, list):
+        raise ValueError("issues is not a list")
     findings: list[Finding] = []
-    for item in data["findings"]:
+    for item in issues:
         if not isinstance(item, dict):
-            raise ValueError("finding is not an object")
-        raw_severity = item.get("severity")
-        severity = _SEVERITY_MAP.get(raw_severity.lower()) if isinstance(raw_severity, str) else None
-        if severity is None:
-            raise ValueError(f"finding has no valid severity: {raw_severity!r}")
-        message = item.get("message") or item.get("description") or "skillspector finding"
-        if not isinstance(message, str) or not message:
-            message = "skillspector finding"
-        file = item.get("file")
-        if not isinstance(file, str) or not file:
-            file = None
-        line = item.get("line")
-        if not isinstance(line, int) or isinstance(line, bool) or line < 1:
-            line = None
-        rule_id = item.get("rule_id") or item.get("id") or "unknown"
+            raise ValueError("issue is not an object")
+        rule_id = item.get("id")
         if not isinstance(rule_id, str) or not rule_id:
-            rule_id = "unknown"
-        findings.append(
-            Finding(
-                rule=f"{SCANNER_NAME}.{rule_id}",
-                severity=severity,
-                category=_category(item.get("category")),
-                message=message,
-                file=file,
-                line=line,
-                source=SCANNER_NAME,
-            )
-        )
-    return findings
+            raise ValueError("issue has no id")
+        severity = item.get("severity")
+        if not isinstance(severity, str) or severity.lower() not in _SEVERITY_MAP:
+            raise ValueError(f"issue {rule_id} has no valid severity: {severity!r}")
+        findings.append(_issue_finding(item))
+    return findings, version_mismatch
 
 
-def run_skillspector(skill_dir, command: str, timeout: int, runner: Runner, workdir) -> ScanResult:
-    # Version probe first; any failure here only means "unknown", except a missing binary.
-    version = "unknown"
+def run_skillspector(skill_dir, command: str, timeout: int, runner: Runner, workdir, pin: dict, identify: Identify) -> ScanResult:
+    # Review fix (Claude): identify first and run exactly the executable whose installation was checked, so the pin
+    # cannot describe one binary while another one runs.
+    identity = identify(command)
+    executable = identity.get("executable") if isinstance(identity, dict) else None
+    if not isinstance(executable, str) or not executable:
+        return _unpinned_result(_scanner_dict(None, identity), check_pin(None, identity, pin))
+
+    # Step 1: version probe. A missing binary is a scanner error; any other failure leaves the version unknown.
+    version = None
     try:
-        _, stdout, _ = runner([command, "--version"], 30)
-        first_line = stdout.splitlines()[0].strip() if stdout else ""
-        if first_line:
-            version = first_line
+        _, stdout, _ = runner([executable, "--version"], 30)
+        version = version_from_output(stdout)
     except FileNotFoundError:
-        return _error_result(version, f"skillspector binary not found: {command}")
+        return _error_result(_scanner_dict(version, identity), f"skillspector binary not found: {executable}")
     except Exception:
-        version = "unknown"
+        version = None
 
+    # Step 2: pin check; a mismatch blocks before any scan runs.
+    scanner = _scanner_dict(version, identity)
+    reason = check_pin(version, identity, pin)
+    if reason:
+        return _unpinned_result(scanner, reason)
+
+    # Step 3: the scan itself.
     out_file = Path(workdir) / OUTPUT_NAME
     if out_file.exists():
         out_file.unlink()
-    argv = skillspector_argv(command, skill_dir, out_file)
+    argv = skillspector_argv(executable, skill_dir, out_file)
     try:
-        runner(argv, timeout)
+        code, _, _ = runner(argv, timeout)
     except FileNotFoundError:
-        return _error_result(version, f"skillspector binary not found: {command}")
+        return _error_result(scanner, f"skillspector binary not found: {command}")
     except Exception as exc:
-        return _error_result(version, f"skillspector scan failed: {type(exc).__name__}: {exc}")
+        return _error_result(scanner, f"skillspector scan failed: {type(exc).__name__}: {exc}")
+    if code not in (0, 1):
+        return _error_result(scanner, f"skillspector exited with code {code}")
 
+    # Step 4: parse and validate the report.
     try:
         text = out_file.read_text(encoding="utf-8")
     except OSError:
-        return _error_result(version, "skillspector produced no output file")
+        return _error_result(scanner, "unexpected skillspector report: no output file")
     try:
         data = json.loads(text)
     except ValueError:
-        return _error_result(version, "skillspector output is not valid JSON")
+        return _error_result(scanner, "unexpected skillspector report: output is not valid JSON")
     try:
-        findings = _parse_findings(data)
+        findings, version_mismatch = _parse_report(data, pin)
     except ValueError as exc:
-        return _error_result(version, f"unexpected skillspector report schema: {exc}")
-    return ScanResult(findings=findings, scanner={"name": SCANNER_NAME, "version": version or "unknown"})
+        return _error_result(scanner, f"unexpected skillspector report: {exc}")
+    if version_mismatch:
+        return _unpinned_result(scanner, version_mismatch)
+    return ScanResult(findings=findings, scanner=scanner)

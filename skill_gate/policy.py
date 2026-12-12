@@ -6,7 +6,9 @@ Fail closed: an invalid policy raises PolicyError and the caller must not produc
 The policy file is owner-editable, but it cannot go below these floors:
 - CRITICAL always blocks;
 - findings in the categories `scanner_error` and `source` always block;
-- HIGH findings in exfiltration, credential access, remote code execution and obfuscation always block;
+- HIGH findings in exfiltration, credential access, remote code execution, obfuscation and unmapped scanner rules
+  (`scanner_unmapped`, a SkillSpector rule id skill-gate does not know) always block;
+- the scanner must be pinned (`scanners.skillspector.pin`: version, commit, repository);
 - the REVIEW threshold is MEDIUM or stricter;
 - only the skill-gate content rules (`rule.*`) can be switched off; structure, source and scanner findings cannot.
 """
@@ -18,10 +20,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .model import CATEGORIES, SEVERITIES, SEVERITY_RANK, Finding, PolicyError
+from .scanner_pin import SHA, VERSION_LINE, normalize_repository
 
 FLOOR_BLOCK_SEVERITIES = frozenset({"CRITICAL"})
 FLOOR_BLOCK_CATEGORIES = frozenset({"scanner_error", "source"})
-FLOOR_BLOCK_HIGH_CATEGORIES = frozenset({"exfiltration", "credential_access", "remote_code_execution", "obfuscation"})
+FLOOR_BLOCK_HIGH_CATEGORIES = frozenset(
+    {"exfiltration", "credential_access", "remote_code_execution", "obfuscation", "scanner_unmapped"}
+)
 MAX_REVIEW_THRESHOLD = "MEDIUM"
 LIMIT_KEYS = ("max_files", "max_file_bytes", "max_total_bytes", "max_line_length", "max_download_bytes")
 
@@ -29,7 +34,8 @@ _TOP_KEYS = {"version", "block", "review", "limits", "scanners", "disabled_rules
 MAX_HOST_MANAGED = 20
 _BLOCK_KEYS = {"severities", "high_in_categories", "categories"}
 _REVIEW_KEYS = {"min_severity", "categories"}
-_SCANNER_KEYS = {"required", "command", "timeout_seconds"}
+_SCANNER_KEYS = {"required", "command", "timeout_seconds", "pin"}
+_PIN_KEYS = {"version", "commit", "repository"}
 
 
 @dataclass(frozen=True)
@@ -115,6 +121,13 @@ def validate_policy(data: object) -> dict:
     if not isinstance(command, str) or not command or command.startswith("-") or any(c.isspace() for c in command):
         _fail("scanners.skillspector.command must be one executable name or path")
     _positive_int(spector["timeout_seconds"], "scanners.skillspector.timeout_seconds")
+    pin = _exact_keys(spector["pin"], _PIN_KEYS, "scanners.skillspector.pin")
+    if not isinstance(pin["version"], str) or not VERSION_LINE.fullmatch(f"SkillSpector v{pin['version']}"):
+        _fail("scanners.skillspector.pin.version must be a version like 2.13.9")
+    if not isinstance(pin["commit"], str) or not SHA.fullmatch(pin["commit"]):
+        _fail("scanners.skillspector.pin.commit must be a full 40-character lowercase commit SHA")
+    if not isinstance(pin["repository"], str) or normalize_repository("https://" + pin["repository"]) is None:
+        _fail("scanners.skillspector.pin.repository must look like github.com/<owner>/<repo>")
 
     disabled = top["disabled_rules"]
     if not isinstance(disabled, list) or not all(isinstance(r, str) for r in disabled):

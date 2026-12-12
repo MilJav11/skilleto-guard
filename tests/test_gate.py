@@ -7,7 +7,8 @@ from skill_gate.model import GateError
 from skill_gate.state import Paths, load_lock
 from skill_gate.treehash import tree_hash
 from tests.helpers import (
-    SHA, FakeScanner, TempDirTest, default_policy, fixed_now, ls_remote_output, materialize, policy_without_scanner, repo_tarball,
+    PINNED_IDENTITY, SHA, FakeScanner, TempDirTest, default_policy, fixed_now, ls_remote_output, materialize, policy_without_scanner,
+    repo_tarball, skillspector_issue, skillspector_report,
 )
 
 
@@ -33,7 +34,8 @@ class GateTestCase(TempDirTest):
             self.downloads.append(url)
             return self.archives[url.rsplit("/", 1)[-1]]
         return Runtime(paths=self.paths, policy=policy or default_policy(), ls_remote=lambda url: ls_remote_output(),
-                       download=download, scanner_runner=self.scanner, now=fixed_now, user="owner")
+                       download=download, scanner_runner=self.scanner, now=fixed_now, user="owner",
+                       scanner_identity=lambda command: dict(PINNED_IDENTITY))
 
 
 class CheckTest(GateTestCase):
@@ -48,7 +50,7 @@ class CheckTest(GateTestCase):
         self.assertEqual(result.tree_hash, tree_hash(result.quarantine))
         self.assertEqual(result.token, make_token("clean", SHA, result.tree_hash))
         self.assertEqual(result.files, ["SKILL.md"])
-        self.assertEqual(result.scanners, [{"name": "skillspector", "version": "skillspector 9.9.9-fake"}])
+        self.assertEqual(result.scanners, [{"name": "skillspector", "version": "2.13.9", "commit": PINNED_IDENTITY["commit"]}])
         data = json.loads(json.dumps(result.to_dict()))
         self.assertEqual((data["verdict"], data["token"], data["sha"]), ("PASS", result.token, SHA))
         self.assertIn("findings", data)
@@ -81,8 +83,26 @@ class CheckTest(GateTestCase):
 
     def test_scanner_findings_count(self):
         self.publish("clean")
-        self.scanner.report = {"findings": [{"severity": "high", "category": "exfiltration", "message": "x"}]}
+        self.scanner.report = skillspector_report([skillspector_issue("E4", "HIGH")])
         self.assertEqual(check("owner/repo", "clean", self.runtime()).verdict.verdict, "BLOCK")
+
+    def test_unpinned_scanner_blocks_before_scanning(self):
+        self.publish("clean")
+        rt = self.runtime()
+        other = dict(PINNED_IDENTITY, commit="d695bf06922eabf07ba2c4bc0c91d4af932c512a")
+        rt = type(rt)(**{**rt.__dict__, "scanner_identity": lambda command: other})
+        result = check("owner/repo", "clean", rt)
+        self.assertEqual(result.verdict.verdict, "BLOCK")
+        self.assertEqual([f.rule for f in result.findings if f.source == "skillspector"], ["scanner.unpinned"])
+        self.assertEqual([c for c in self.scanner.calls if c[1:2] == ["scan"]], [])
+        self.assertEqual(result.scanners, [{"name": "skillspector", "version": "2.13.9", "commit": other["commit"]}])
+
+    def test_unmapped_high_scanner_rule_blocks(self):
+        self.publish("clean")
+        self.scanner.report = skillspector_report([skillspector_issue("ZZ1", "HIGH")])
+        result = check("owner/repo", "clean", self.runtime())
+        self.assertEqual(result.verdict.verdict, "BLOCK")
+        self.assertIn("scanner_unmapped", result.verdict.groups)
 
     def test_scanner_not_required_is_not_called(self):
         self.publish("clean")
