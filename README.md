@@ -27,6 +27,11 @@ npx skills add sgtkingo/Skilleto --skill skilleto -g -a codex
 
 ---
 
+> **Fork note (G5a, 2026-12-14):** most of this README is still upstream Skilleto text and is rewritten in G5b.
+> Upstream files it linked to (the `skills/skilleto/` PoC, `docs/PROJECT.md`, `docs/README.md`, `docs/DEPLOY.md`,
+> `tests/results.md`, `install.ps1`) were removed from this fork; they remain in the upstream repository
+> [sgtkingo/Skilleto](https://github.com/sgtkingo/Skilleto), which G5b credits.
+
 ## The idea
 
 AI agents can reason, write code, and use tools. But specialized tasks often benefit from reusable **Agent Skills** — and finding, evaluating, and installing those skills is still largely a manual process.
@@ -83,9 +88,7 @@ Skilleto is designed around four principles:
 
 The initial discovery ecosystem is [skills.sh](https://skills.sh), leveraging its [find-skills](https://www.skills.sh/vercel-labs/skills/find-skills) workflow. Initial target agents include **Codex** and **Claude Code**.
 
-The pure-skill PoC is implemented in [`skills/skilleto/`](skills/skilleto/SKILL.md).
-See the [PoC overview](docs/README.md), [deployment runbook](docs/DEPLOY.md)
-and [verification results](tests/results.md) for setup and current test coverage.
+The pure-skill PoC is implemented upstream in `skills/skilleto/`.
 
 ## Install the PoC
 
@@ -127,7 +130,7 @@ npx skills add sgtkingo/Skilleto --skill skilleto -a claude-code
 ```
 
 **Without Node.js**, the installers [`install.sh`](install.sh) and
-[`install.ps1`](install.ps1) cover Claude Code and Codex
+`install.ps1` (upstream only) cover Claude Code and Codex
 (`SKILLETO_HOST=codex` or `both`) and also install for all projects:
 
 ```sh
@@ -142,7 +145,6 @@ irm https://raw.githubusercontent.com/sgtkingo/Skilleto/main/install.ps1 | iex
 
 For the current project only, add `SKILLETO_SCOPE=project`. Run them again
 with `SKILLETO_UPDATE=1` to update; they never overwrite a changed skill.
-See the [PoC overview](docs/README.md#quick-start) for all options.
 
 Then start a new agent session, give it a task and say *Use Skilleto*.
 
@@ -182,6 +184,6 @@ Skilleto is **not** a new skill marketplace, a replacement for existing agents, 
 
 *Skilleto is an early-stage project.*
 
-[Project vision](docs/PROJECT.md) · [MIT License](LICENSE) · [skille.to](https://skille.to) *(planned website)*
+[Project vision (upstream)](https://github.com/sgtkingo/Skilleto/blob/main/docs/PROJECT.md) · [MIT License](LICENSE) · [skille.to](https://skille.to) *(planned website)*
 
 </div>
