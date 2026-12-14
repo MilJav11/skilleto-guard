@@ -22,6 +22,11 @@
 #                       the commit pinned in this file
 #   SKILL_GATE_UPDATE   1 updates an existing install; check only reports
 #   SKILL_GATE_FORCE    1 replaces a changed install after a backup
+#
+# It also puts the default radar list (radar/sources.json) into
+# ~/.config/skill-gate/radar/ ($XDG_CONFIG_HOME/skill-gate/radar/ when set),
+# where `skill-gate radar` finds it. That file is yours to edit: an existing
+# one is never replaced, not even with SKILL_GATE_FORCE=1.
 set -eu
 
 repo="MilJav11/skilleto-guard"
@@ -58,6 +63,8 @@ fi
 if [ -n "${XDG_DATA_HOME:-}" ]; then data_home="$XDG_DATA_HOME"; else data_home="$HOME/.local/share"; fi
 runtime="$data_home/skill-gate"
 link="$HOME/.local/bin/skill-gate"
+if [ -n "${XDG_CONFIG_HOME:-}" ]; then config_home="$XDG_CONFIG_HOME"; else config_home="$HOME/.config"; fi
+radar_dir="$config_home/skill-gate/radar"
 
 # The managed files, relative to the source root and to the runtime.
 managed() {
@@ -228,6 +235,20 @@ fi
 if [ -z "$link_ok" ]; then
   ln -s "$runtime/bin/skill-gate" "$link"
   say "linked $link -> $runtime/bin/skill-gate"
+fi
+
+# 5. The default radar list: user-editable, outside the runtime and its manifest. An existing file or symlink
+# (even a dangling one) is never replaced. A failure here does not undo the runtime install.
+radar_list="$radar_dir/sources.json"
+if [ -e "$radar_list" ] || [ -L "$radar_list" ]; then
+  say "kept your radar list $radar_list"
+elif [ -f "$source/radar/sources.json" ]; then
+  if mkdir -p "$radar_dir" 2>/dev/null && [ ! -L "$radar_dir" ] &&
+     cp "$source/radar/sources.json" "$radar_list" 2>/dev/null; then
+    say "installed the default radar list $radar_list (edit it freely; updates never replace it)"
+  else
+    say "note: could not write the default radar list to $radar_list; skill-gate radar then needs --sources"
+  fi
 fi
 
 case ":$PATH:" in

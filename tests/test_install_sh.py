@@ -302,3 +302,113 @@ class UpdateTest(InstallShTestCase):
         self.assertFalse((self.runtime / "skill_gate" / "evil.py").exists())
         self.assertEqual(self.installed_files() - {p for p in self.installed_files() if p.startswith("runtime-backups/")},
                          managed_files())
+
+
+def _can_unshare_network():
+    """`unshare -rn` gives a process no network at all (a new user and network namespace)."""
+    if not shutil.which("unshare"):
+        return False
+    try:
+        return subprocess.run(["unshare", "-rn", "true"], capture_output=True, timeout=30).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+class RadarDefaultListTest(InstallShTestCase):
+    """G5c 1c (owner, 2026-12-14): install.sh puts the repo's `radar/sources.json` into
+    `$XDG_CONFIG_HOME/skill-gate/radar/sources.json` (or `~/.config/skill-gate/radar/sources.json`), outside the runtime
+    and its manifest, and never replaces a file (or a symlink) that is already there, even with SKILL_GATE_FORCE=1.
+    If that folder cannot be written, the runtime install still succeeds and says so."""
+
+    def setUp(self):
+        super().setUp()
+        self.radar = self.home / ".config" / "skill-gate" / "radar"
+        self.default = (REPO / "radar" / "sources.json").read_bytes()
+
+    def test_fresh_install_puts_the_default_list_in_the_config_folder(self):
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.output)
+        target = self.radar / "sources.json"
+        self.assertEqual(target.read_bytes(), self.default)
+        self.assertEqual(sorted(p.name for p in self.radar.iterdir()), ["sources.json"])
+        self.assertIn(str(target), result.output)
+        # The runtime stays as it was: no radar folder, nothing new in the manifest.
+        self.assertEqual(self.installed_files(), managed_files())
+        self.assertNotIn("sources.json", (self.runtime / ".skill-gate-sha256").read_text())
+        self.assertFalse((self.runtime / "radar").exists())
+
+    def test_respects_xdg_config_home(self):
+        config = self.tmp / "xdg-config"
+        result = self.run_install({"XDG_CONFIG_HOME": str(config)})
+        self.assertEqual(result.returncode, 0, result.output)
+        self.assertEqual((config / "skill-gate" / "radar" / "sources.json").read_bytes(), self.default)
+        self.assertFalse((self.home / ".config").exists())
+
+    def test_an_edited_list_survives_update_and_force(self):
+        first = self.run_install()
+        self.assertEqual(first.returncode, 0, first.output)
+        target = self.radar / "sources.json"
+        target.write_text('{"version": 1, "repos": ["me/mine"]}\n')
+        # Make an update necessary: change a managed file (forced update) and also run a plain update.
+        (self.runtime / "policy" / "default.json").write_text("{}\n")
+        for extra in ({"SKILL_GATE_UPDATE": "1", "SKILL_GATE_FORCE": "1"}, {"SKILL_GATE_UPDATE": "1"}):
+            with self.subTest(extra=extra):
+                result = self.run_install(extra)
+                self.assertEqual(result.returncode, 0, result.output)
+                self.assertEqual(target.read_text(), '{"version": 1, "repos": ["me/mine"]}\n')
+        self.assertEqual(sorted(p.name for p in self.radar.iterdir()), ["sources.json"])
+
+    def test_a_symlink_in_place_is_left_alone(self):
+        self.radar.mkdir(parents=True)
+        elsewhere = self.tmp / "elsewhere.json"
+        target = self.radar / "sources.json"
+        target.symlink_to(elsewhere)  # dangling: `[ -e ]` is false for it, so the script must test `-L` too
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.output)
+        self.assertTrue(target.is_symlink())
+        self.assertEqual(os.readlink(target), str(elsewhere))
+        self.assertFalse(elsewhere.exists())
+        self.assertIn(f"kept your radar list {target}", result.output)
+
+    def test_an_unwritable_config_folder_does_not_fail_the_install(self):
+        (self.home / ".config").mkdir()
+        (self.home / ".config" / "skill-gate").write_text("not a folder\n")
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.output)
+        self.assertEqual(self.installed_files(), managed_files())
+        self.assertIn("radar", result.output)
+        self.assertEqual((self.home / ".config" / "skill-gate").read_text(), "not a folder\n")
+
+    def test_no_list_in_the_source_is_skipped(self):
+        source = self.tmp / "src"
+        shutil.copytree(REPO, source, ignore=shutil.ignore_patterns(".git", "__pycache__", "radar", "reports", "tests"))
+        result = self.run_install({"SKILL_GATE_SOURCE": str(source)})
+        self.assertEqual(result.returncode, 0, result.output)
+        self.assertFalse(self.radar.exists())
+
+    def test_check_mode_writes_nothing(self):
+        result = self.run_install({"SKILL_GATE_UPDATE": "check"})
+        self.assertEqual(result.returncode, 0, result.output)
+        self.assertFalse((self.home / ".config").exists())
+
+    @unittest.skipUnless(_can_unshare_network(), "unshare -rn is not available")
+    def test_installed_radar_finds_the_list_with_no_flags(self):
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.output)
+        project = self.tmp / "project"
+        project.mkdir()
+        env = {"HOME": str(self.home), "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C"}
+        # No network inside the namespace: the config is valid, every GitHub call fails, so exit 30 comes from
+        # "no repository could be read" (with JSON on stdout and a digest), not from a missing or invalid list.
+        radar = subprocess.run(["unshare", "-rn", str(self.link), "radar"], env=env, cwd=project, capture_output=True,
+                               text=True, timeout=120)
+        self.assertEqual(radar.returncode, 30, radar.stderr)
+        self.assertIn("no repository could be read", radar.stderr)
+        data = json.loads(radar.stdout)
+        self.assertEqual(data["repos_ok"], 0)
+        digest = Path(data["digest"])
+        self.assertEqual(digest.parent, self.radar)
+        self.assertTrue(digest.is_file())
+        self.assertEqual((self.radar / "sources.json").read_bytes(), self.default)
+        # Running the runtime writes Python's own bytecode cache next to the modules (pre-existing); nothing else.
+        self.assertEqual({p for p in self.installed_files() if "__pycache__/" not in p}, managed_files())

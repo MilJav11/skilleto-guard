@@ -33,7 +33,6 @@ from .radar import run_radar
 from .state import Paths
 
 POLICY_FILE = Path(__file__).resolve().parent.parent / "policy" / "default.json"
-REPO_ROOT = Path(__file__).resolve().parent.parent
 LAUNCHER_PATH = Path(__file__).resolve().parent.parent / "bin" / "skill-gate"
 
 _EXIT_BY_VERDICT = {"PASS": 0, "REVIEW": 10, "BLOCK": 20}
@@ -119,10 +118,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--accept-review", action="store_true")
 
     p = sub.add_parser("radar", allow_abbrev=False,
-                       help="digest of new or updated skills in the repos listed in radar/sources.json (never installs)")
-    p.add_argument("--sources", default=str(REPO_ROOT / "radar" / "sources.json"))
-    p.add_argument("--seen", default=str(REPO_ROOT / "radar" / "seen.json"))
-    p.add_argument("--out-dir", default=str(REPO_ROOT / "reports"))
+                       help="digest of new or updated skills in the repos listed in "
+                            "~/.config/skill-gate/radar/sources.json (never installs)")
+    p.add_argument("--sources", default=None,
+                   help="default: ~/.config/skill-gate/radar/sources.json "
+                        "(or $XDG_CONFIG_HOME/skill-gate/radar/sources.json)")
+    p.add_argument("--seen", default=None,
+                   help="default: ~/.config/skill-gate/radar/seen.json "
+                        "(or $XDG_CONFIG_HOME/skill-gate/radar/seen.json)")
+    p.add_argument("--out-dir", default=None,
+                   help="default: the folder itself, ~/.config/skill-gate/radar/ "
+                        "(or $XDG_CONFIG_HOME/skill-gate/radar/)")
     p.add_argument("--project", default=".")
 
     p = sub.add_parser("enable", help="enable host enforcement (hooks and permission rules) in a project")
@@ -135,6 +141,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("event", choices=("pre-tool-use", "session-start"))
 
     return parser
+
+
+def radar_dir(env) -> Path:
+    """G5c 1c: the default radar folder, from the given environment mapping (never os.environ)."""
+    xdg = env.get("XDG_CONFIG_HOME")
+    if isinstance(xdg, str) and xdg:
+        return Path(xdg) / "skill-gate" / "radar"
+    home = env.get("HOME")
+    if isinstance(home, str) and home:
+        return Path(home) / ".config" / "skill-gate" / "radar"
+    raise GateError("HOME is not set, so the default radar folder is unknown; pass --sources, --seen and --out-dir")
 
 
 def _emit(obj: dict, stdout) -> None:
@@ -396,6 +413,17 @@ def main(argv=None, runtime_factory=None, stdout=None, stderr=None, stdin=None, 
 
     factory = runtime_factory or default_runtime
     try:
+        if args.command == "radar" and (args.sources is None or args.seen is None or args.out_dir is None):
+            folder = radar_dir(env)
+            if args.sources is None:
+                args.sources = str(folder / "sources.json")
+                if not os.path.lexists(args.sources):
+                    raise GateError(f"{args.sources} does not exist; install.sh puts the default radar list there, "
+                                    f"or pass --sources <file>")
+            if args.seen is None:
+                args.seen = str(folder / "seen.json")
+            if args.out_dir is None:
+                args.out_dir = str(folder)
         rt = factory()
         return _COMMANDS[args.command](args, rt, stdout, stderr)
     except InstallRefused as error:

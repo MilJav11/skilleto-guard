@@ -155,14 +155,17 @@ hook runs `audit` and shows what got past.
 
 ## Radar
 
-A manual digest of new or updated skills in repos you list. **It never installs anything.** The installed runtime has no
-list yet, so copy the example `radar/sources.json` from a clone of this repo (`repos` of `owner/repo`, `max_picks`,
-`budget`) and point the command at it. Run it from a project folder (or add `--project`): it skips skills you already have.
+A manual digest of new or updated skills in repos you list. **It never installs anything.** `install.sh` puts a default
+list into `~/.config/skill-gate/radar/sources.json` (`$XDG_CONFIG_HOME/skill-gate/radar/` when that is set): `repos` of
+`owner/repo`, `max_picks`, `budget`. Edit it freely; an update never replaces it. Run the radar from a project folder (or
+add `--project`): it skips skills you already have.
 
 ```sh
-mkdir -p ~/radar && cp ~/tools/skilleto-guard/radar/sources.json ~/radar/
-skill-gate radar --sources ~/radar/sources.json --seen ~/radar/seen.json --out-dir ~/radar
+skill-gate radar
 ```
+
+The digests `radar-YYYY-MM-DD.md` and `seen.json` (picks already shown) go into the same folder. `--sources`, `--seen` and
+`--out-dir` override each path.
 
 It reads the GitHub REST API without a token (60 requests an hour; the budget in `sources.json` caps the calls, and it
 stops on the first 403 or 429). Updates and new picks are checked, up to `max_checks`, and `radar-YYYY-MM-DD.md` has one card per skill: verdict, top

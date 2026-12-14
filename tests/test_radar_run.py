@@ -501,13 +501,147 @@ class RadarCliTest(RadarCase):
                     self.run_cli(*extra)
                 self.assertEqual(caught.exception.code, 2)
 
-    def test_default_paths_point_into_the_repo_checkout(self):
+    def test_parser_leaves_the_three_paths_unset(self):
+        # G5c 1c: the defaults come from the environment at run time (RadarDefaultPathsTest), not from the checkout.
         parser_defaults = cli._build_parser().parse_args(["radar"])
-        root = cli.POLICY_FILE.parent.parent
-        self.assertEqual(parser_defaults.sources, str(root / "radar" / "sources.json"))
-        self.assertEqual(parser_defaults.seen, str(root / "radar" / "seen.json"))
-        self.assertEqual(parser_defaults.out_dir, str(root / "reports"))
+        self.assertEqual((parser_defaults.sources, parser_defaults.seen, parser_defaults.out_dir), (None, None, None))
         self.assertEqual(parser_defaults.project, ".")
+
+    def test_all_three_flags_need_no_home(self):
+        self.publish_many("clean")
+        out, err = io.StringIO(), io.StringIO()
+        argv = ["radar", "--sources", str(self.sources), "--seen", str(self.seen), "--out-dir", str(self.out),
+                "--project", str(self.project)]
+        with mock.patch.object(realio, "github_api_get", self.gh):
+            code = cli.main(argv, runtime_factory=lambda: self.runtime(), stdout=out, stderr=err, env={})
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertTrue((self.out / f"radar-{DAY}.md").is_file())
+
+
+class RadarDefaultPathsTest(RadarCase):
+    """G5c 1c (owner, 2026-12-14): with no flags, `skill-gate radar` uses one user-editable folder,
+    `$XDG_CONFIG_HOME/skill-gate/radar/` (when XDG_CONFIG_HOME is set and not empty) or else `$HOME/.config/skill-gate/radar/`:
+    `sources.json`, `seen.json` and the digests `radar-YYYY-MM-DD.md` all live there. install.sh puts the default
+    `sources.json` there. Each of `--sources`, `--seen` and `--out-dir` still overrides its own default. The folder is
+    computed from the `env` given to `cli.main`, never from `os.environ` directly."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = self.tmp / "envhome"
+        self.home.mkdir()
+
+    def radar_dir(self, base=None):
+        return (base or self.home / ".config") / "skill-gate" / "radar"
+
+    def put_sources(self, folder):
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "sources.json").write_text(self.sources.read_text(encoding="utf-8"), encoding="utf-8")
+
+    def run_default(self, env, *extra):
+        out, err = io.StringIO(), io.StringIO()
+        argv = ["radar", "--project", str(self.project), *extra]
+        with mock.patch.object(realio, "github_api_get", self.gh):
+            code = cli.main(argv, runtime_factory=lambda: self.runtime(), stdout=out, stderr=err, env=env)
+        text = out.getvalue()
+        return code, (json.loads(text) if text.strip() else None), err.getvalue()
+
+    def test_no_flags_use_the_config_folder_under_home(self):
+        folder = self.radar_dir()
+        self.put_sources(folder)
+        self.publish_many("clean")
+        code, data, err = self.run_default({"HOME": str(self.home)})
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data["digest"], str(folder / f"radar-{DAY}.md"))
+        self.assertTrue((folder / f"radar-{DAY}.md").is_file())
+        self.assertEqual(load_seen(folder / "seen.json"), {("owner/repo", "clean"): SHA})
+        self.assertFalse(self.out.exists())
+        self.assertFalse((self.tmp / "radar" / "seen.json").exists())
+
+    def test_xdg_config_home_wins_over_home(self):
+        xdg = self.tmp / "xdg"
+        folder = self.radar_dir(xdg)
+        self.put_sources(folder)
+        self.publish_many("clean")
+        code, data, err = self.run_default({"HOME": str(self.home), "XDG_CONFIG_HOME": str(xdg)})
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data["digest"], str(folder / f"radar-{DAY}.md"))
+        self.assertTrue((folder / "seen.json").is_file())
+        self.assertFalse((self.home / ".config").exists())
+
+    def test_empty_xdg_config_home_falls_back_to_home(self):
+        folder = self.radar_dir()
+        self.put_sources(folder)
+        self.publish_many("clean")
+        code, data, err = self.run_default({"HOME": str(self.home), "XDG_CONFIG_HOME": ""})
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data["digest"], str(folder / f"radar-{DAY}.md"))
+
+    def test_xdg_config_home_alone_needs_no_home(self):
+        xdg = self.tmp / "xdg"
+        self.put_sources(self.radar_dir(xdg))
+        self.publish_many("clean")
+        code, data, err = self.run_default({"XDG_CONFIG_HOME": str(xdg)})
+        self.assertEqual(code, 0, err)
+
+    def test_each_flag_overrides_only_its_own_default(self):
+        folder = self.radar_dir()
+        self.put_sources(folder)
+        self.publish_many("clean")
+        code, data, err = self.run_default({"HOME": str(self.home)}, "--sources", str(self.sources))
+        self.assertEqual(code, 0, err)
+        self.assertTrue((folder / f"radar-{DAY}.md").is_file())
+        self.assertTrue((folder / "seen.json").is_file())
+        (folder / "sources.json").unlink()
+        self.gh.calls.clear()
+        code, data, err = self.run_default({"HOME": str(self.home)}, "--sources", str(self.sources), "--out-dir", str(self.out))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data["digest"], str(self.out / f"radar-{DAY}.md"))
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), [f"radar-{DAY}.md", "seen.json"])
+        code, data, err = self.run_default({"HOME": str(self.home)}, "--sources", str(self.sources), "--seen", str(self.seen),
+                                           "--out-dir", str(self.out))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data["digest"], str(self.out / f"radar-{DAY}-2.md"))
+        self.assertTrue(self.seen.is_file())
+        self.seen.unlink()
+        code, data, err = self.run_default({"HOME": str(self.home)}, "--sources", str(self.sources), "--seen", str(self.seen))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data["digest"], str(folder / f"radar-{DAY}-2.md"))
+        self.assertTrue(self.seen.is_file())
+
+    def test_missing_default_list_exits_30_with_a_hint_and_no_network(self):
+        code, data, err = self.run_default({"HOME": str(self.home)})
+        self.assertEqual((code, data), (30, None))
+        self.assertEqual(self.gh.calls, [])
+        expected = self.radar_dir() / "sources.json"
+        self.assertIn(str(expected), err)
+        self.assertIn("install.sh", err)
+        self.assertIn("--sources", err)
+        self.assertFalse(self.radar_dir().exists())
+
+    def test_no_home_and_no_xdg_config_home_exits_30_without_network(self):
+        for env in ({}, {"HOME": ""}, {"XDG_CONFIG_HOME": ""}):
+            with self.subTest(env=env):
+                code, data, err = self.run_default(env)
+                self.assertEqual((code, data), (30, None))
+                self.assertEqual(self.gh.calls, [])
+                self.assertIn("HOME", err)
+
+    def test_the_env_argument_is_used_not_os_environ(self):
+        folder = self.radar_dir()
+        self.put_sources(folder)
+        self.publish_many("clean")
+        decoy = self.tmp / "decoy"
+        with mock.patch.dict("os.environ", {"HOME": str(decoy), "XDG_CONFIG_HOME": str(decoy)}):
+            code, data, err = self.run_default({"HOME": str(self.home)})
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data["digest"], str(folder / f"radar-{DAY}.md"))
+        self.assertFalse(decoy.exists())
+
+    def test_help_names_the_default_folder(self):
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out), self.assertRaises(SystemExit):
+            cli.main(["radar", "--help"], env={"HOME": str(self.home)})
+        self.assertIn("~/.config/skill-gate/radar", " ".join(out.getvalue().split()))
 
 
 class ReadDescriptionHeadTest(GateTestCase):

@@ -159,15 +159,17 @@ režime oprávnení. Priame zápisy do priečinkov so skillmi, `npx skills add` 
 
 ## Radar
 
-Ručný prehľad nových alebo aktualizovaných skillov v repách, ktoré uvedieš. **Nikdy nič neinštaluje.** Nainštalovaný
-runtime zatiaľ nemá zoznam, preto skopíruj ukážkový `radar/sources.json` z klonu tohto repa (`repos` ako `owner/repo`,
-`max_picks`, `budget`) a nasmeruj naň príkaz. Spusti ho z priečinka projektu (alebo pridaj `--project`): preskočí skilly,
-ktoré už máš.
+Ručný prehľad nových alebo aktualizovaných skillov v repách, ktoré uvedieš. **Nikdy nič neinštaluje.** `install.sh` dá
+predvolený zoznam do `~/.config/skill-gate/radar/sources.json` (`$XDG_CONFIG_HOME/skill-gate/radar/`, ak je nastavené):
+`repos` ako `owner/repo`, `max_picks`, `budget`. Môžeš ho voľne upravovať; aktualizácia ho nikdy neprepíše. Radar spusti
+z priečinka projektu (alebo pridaj `--project`): preskočí skilly, ktoré už máš.
 
 ```sh
-mkdir -p ~/radar && cp ~/tools/skilleto-guard/radar/sources.json ~/radar/
-skill-gate radar --sources ~/radar/sources.json --seen ~/radar/seen.json --out-dir ~/radar
+skill-gate radar
 ```
+
+Prehľady `radar-RRRR-MM-DD.md` a `seen.json` (už ukázané tipy) idú do toho istého priečinka. `--sources`, `--seen` a
+`--out-dir` menia každú cestu zvlášť.
 
 Číta REST API GitHubu bez tokenu (60 požiadaviek za hodinu; rozpočet v `sources.json` obmedzuje počet volaní a pri
 prvom 403 alebo 429 sa zastaví). Aktualizácie a nové tipy sa kontrolujú najviac do `max_checks` a `radar-RRRR-MM-DD.md`
