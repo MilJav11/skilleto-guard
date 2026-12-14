@@ -216,6 +216,9 @@ skill-gate stops accidents and naive attacks. It is not a security boundary.
   and falls back to a built-in list offline.
 - **`install --override` prints its success line without the finding counts**; the counts appear on `check`.
 - **`.otf` fonts with TrueType outlines** (`00 01 00 00`) stay BLOCK, because the signature does not match the extension.
+- **Repositories over 50 MB cannot be checked.** `check` downloads the whole repository archive, and the limit is
+  `max_download_bytes` (50 MB) in the policy. A larger archive stops the download and `check` exits 30 with no verdict
+  (seen in G5c on `heygen-com/hyperframes`). Nothing is installed.
 - **Linux, macOS and WSL only.** Python 3.12 is required. skill-gate itself uses only the standard library.
 
 ## Calibration

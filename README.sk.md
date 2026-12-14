@@ -220,6 +220,9 @@ skill-gate zastaví nehody a naivné útoky. Nie je to bezpečnostná hranica.
   hľadať na osv.dev a offline sa vráti na vstavaný zoznam.
 - **`install --override` vypíše úspešný riadok bez počtov nálezov**; počty ukáže `check`.
 - **Fonty `.otf` s obrysmi TrueType** (`00 01 00 00`) ostávajú BLOCK, lebo podpis nesedí s príponou.
+- **Repozitáre nad 50 MB sa nedajú skontrolovať.** `check` sťahuje archív celého repozitára a limit je
+  `max_download_bytes` (50 MB) v politike. Väčší archív zastaví sťahovanie a `check` skončí s kódom 30 bez verdiktu
+  (videné v G5c na `heygen-com/hyperframes`). Nič sa nenainštaluje.
 - **Len Linux, macOS a WSL.** Vyžaduje sa Python 3.12. Samotný skill-gate používa iba štandardnú knižnicu.
 
 ## Kalibrácia
