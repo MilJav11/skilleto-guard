@@ -171,6 +171,23 @@ def _logical_lines(lines: list[str]) -> list[tuple[int, str]]:
     return out
 
 
+def _continued_lines(lines: list[str], marker: str) -> list[tuple[int, int, str]]:
+    """G5a A3: (first, last line number, joined text) for each run of lines continued by a trailing marker (a
+    backslash, or a PowerShell backtick); lines without a continuation are left out. List join: linear."""
+    out: list[tuple[int, int, str]] = []
+    index = 0
+    while index < len(lines):
+        start, parts = index, [lines[index]]
+        while parts[-1].endswith(marker) and index + 1 < len(lines):
+            parts[-1] = parts[-1][:-1]
+            index += 1
+            parts.append(lines[index])
+        if index > start:
+            out.append((start + 1, index + 1, " ".join(parts)))
+        index += 1
+    return out
+
+
 def scan_rules(root: Path, frontmatter: dict[str, str]) -> list[Finding]:
     """Scan every UTF-8 text file under root; binary files are left to the structure check."""
     findings: list[Finding] = []
@@ -210,12 +227,14 @@ def scan_rules(root: Path, frontmatter: dict[str, str]) -> list[Finding]:
         secret_seen = False
         network_line: tuple[int, str] | None = None
         env_line: tuple[int, str] | None = None
+        pipe_lines: set[int] = set()
         # G4h P6' (owner, 2026-12-14): steering text the agent always loads (root SKILL.md) or the owner does not see
         # in a rendered view (HTML comment) is CRITICAL and never overridable; elsewhere it stays HIGH.
         hidden = None if entry.path == "SKILL.md" else _html_comment_lines(lines)
         for lineno, line in enumerate(lines, 1):
             code = bool(is_script) and not _is_comment(suffix, lineno, line)
             if pipe_to_shell(line):
+                pipe_lines.add(lineno)
                 add("rule.pipe_to_shell", "CRITICAL", "remote_code_execution", entry.path, lineno, line)
             if any(p.search(line) for p in EVAL_FETCHED):
                 add("rule.eval_fetched", "CRITICAL", "remote_code_execution", entry.path, lineno, line)
@@ -240,6 +259,15 @@ def scan_rules(root: Path, frontmatter: dict[str, str]) -> list[Finding]:
                     network_line = (lineno, line)
                 if NETWORK.search(line):
                     add("rule.network_script", "MEDIUM", "network", entry.path, lineno, line)
+        # G5a A3 (owner answer G4h-2): `curl ... \` + `| sh` on the next line. A trailing backslash continues both
+        # patterns, a trailing backtick (PowerShell) only the irm/iwr/invoke-* one. Comment lines are joined as well
+        # (physical comment lines are flagged too). Reported at the first physical line, and not again when a physical
+        # line of the same logical line already matched.
+        for marker, pairs in (("\\", PIPE_SHELL), ("`", PIPE_SHELL[1:])):
+            for first, last, logical in _continued_lines(lines, marker):
+                span = range(first, last + 1)
+                if not any(n in pipe_lines for n in span) and pipe_to_shell(logical, pairs):
+                    add("rule.pipe_to_shell", "CRITICAL", "remote_code_execution", entry.path, first, logical)
         for lineno, logical in _logical_lines(lines):
             if _sudo_install(logical):
                 add("rule.sudo_binary_install", "HIGH", "privilege", entry.path, lineno, logical)
