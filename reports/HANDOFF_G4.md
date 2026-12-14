@@ -686,3 +686,59 @@ by the tool-folder + `plugins` word rule). G4f total: 92 mutations, 87 caught, 5
 
 Still open: the DESIGN text proposals above (uninstall row, `try` row, 4.3 backups, section 5) are not applied; add to
 them the plugin protections and `try` enforcement settings. `claude plugin update`: default deny like install (owner).
+
+## Task F3: `skill-gate radar` (owner design 2026-12-14; not implemented yet)
+
+Replaces the earlier F3 text (topic search). skills.sh search stays a possible later option. Usual rules: spec and failing
+tests by Claude first, code through `tool/executor.sh`, Claude reviews, mutation checks, no live run without the owner's OK.
+
+**Input.** `radar/sources.json`, owner-maintained, validated before any network call (invalid or missing -> exit 30):
+`{"version": 1, "repos": ["anthropics/skills", "obra/superpowers", "mattpocock/skills", "vercel-labs/agent-skills"],
+"max_picks": 5, "budget": {"max_api_calls": 20, "max_checks": 5}}`. Repos are `owner/repo` (same rules as `parse_source`,
+no `@ref`), 1-20 entries, no duplicates; `max_picks` 1-5 (default 5); budget values positive integers with caps
+(api calls <= 50, checks <= 10). Unknown keys -> invalid.
+
+**Network: only the documented GitHub REST API, unauthenticated.** Per repo, in order (verify each endpoint and its
+rate-limit text in docs.github.com at spec time; record URLs and quotes in DESIGN section 6 after the owner approves):
+1. `GET https://api.github.com/repos/{owner}/{repo}` -> `default_branch`;
+2. `GET https://api.github.com/repos/{owner}/{repo}/commits/{default_branch}` -> commit `sha` and `commit.tree.sha`;
+3. `GET https://api.github.com/repos/{owner}/{repo}/git/trees/{tree_sha}?recursive=1` -> paths ending `/<name>/SKILL.md`
+   (or `SKILL.md` at the root); `truncated: true` -> the repo is reported as incomplete, nothing guessed.
+- Fetch through skill-gate's own network code: a new `realio` function with the host fixed to `api.github.com`, HTTPS
+  only, redirects refused (any 3xx is an error), size cap (8 MB, the tree limit is 7 MB), timeout, headers `Accept:
+  application/vnd.github+json`, `X-GitHub-Api-Version`, `User-Agent: skill-gate` (generic, nothing personal). No token:
+  `GITHUB_TOKEN` and similar are never read.
+- Budget: every call counts against `max_api_calls`, failed ones too. Rate limits respected: read `X-RateLimit-Remaining`,
+  stop when it reaches a reserve (5); 403/429 or `Retry-After` -> stop at once, no retry, say so in the digest.
+  4 repos x 3 calls = 12 calls per run (unauthenticated core limit 60/hour).
+
+**What it reports.**
+- (a) New skills: skill folders in those repos whose folder name or frontmatter-free name is not installed. "Installed"
+  = lock entries of both scopes (name and `skill_name`) plus every folder in the skill roots of both scopes (same set as
+  the E3 guard), plus entries in `radar/seen.json`. Order: repo order in `sources.json`, then path. At most `max_picks`.
+- (b) Updates: lock entries (both scopes, not `local:`) whose source is one of the listed repos and whose recorded `sha`
+  differs from the repo's current commit: "re-check needed", with the exact `check` command (`--path` = the lock's
+  `skill_path`).
+- Pre-scan: every pick runs `skill-gate check owner/repo@<sha> --skill <name> --path <folder>` (each check counts against
+  `max_checks`; the archive download goes to codeload as today, not the API). Default order: updates first, then new
+  picks (owner may change). When the budget is spent: stop and list what was not checked.
+- Never installs, never writes skill folders. Not behind the permission prompt (owner): it writes only
+  `reports/radar-YYYY-MM-DD.md`, `radar/seen.json` and the cache.
+
+**Digest `reports/radar-YYYY-MM-DD.md`.** One card per pick: name, `owner/repo@sha` (full SHA), repo path, verdict and the
+top 3 grouped findings, the skill's own description marked as the author's claim, why it is listed (new in a trusted
+repo / repo moved on since install), the exact commands: PASS and REVIEW -> `skill-gate try ...` and `skill-gate install
+... --token ...` (`--accept-review` for REVIEW); BLOCK -> no token, no try, no override hint, only the `check` command.
+Plus a budget section (API calls used, rate-limit remaining, checks used, what was skipped and why). Candidate text is
+untrusted: no Markdown links or HTML from it, control characters stripped, Markdown special characters escaped, fields
+length-capped. Shown picks are added to `radar/seen.json` (name, repo, sha); a later `--all` flag may ignore it (open).
+
+**Split for the executor (proposal).** F3a: `realio` GitHub API fetcher + `sources.json` validation; F3b: discovery
+(API calls, budget, rate limits, filtering, updates) with a fake fetcher; F3c: digest rendering and escaping + CLI
+`radar` (exit 0, 30 for config/network errors). Tests: fake fetcher and FakeScanner only, no network.
+
+Open for the owner before coding: updates first or new picks first in the check budget (default: updates first);
+whether `radar/seen.json` is written automatically (default: yes); DESIGN section 6 text (Claude drafts it with the
+GitHub doc evidence).
+
+Then stop.
