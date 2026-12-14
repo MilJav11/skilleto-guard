@@ -57,7 +57,7 @@ class InstallShTestCase(TempDirTest):
             stub.write_text(f'#!/bin/sh\necho "{name} $*" >> "{self.network_log}"\nexit 1\n')
             stub.chmod(0o755)
 
-    def run_install(self, extra=None, source=True, path=None):
+    def run_install(self, extra=None, source=True, path=None, stub_download=False):
         env = {"HOME": str(self.home), "LANG": "C",
                "PATH": str(self.stubs) + ":" + (path or os.environ.get("PATH", "/usr/bin:/bin"))}
         if source:
@@ -66,6 +66,10 @@ class InstallShTestCase(TempDirTest):
         require_fork_installer(INSTALL)  # before any subprocess
         result = subprocess.run(["sh", str(INSTALL)], env=env, cwd=self.tmp, capture_output=True, text=True, timeout=120)
         result.output = result.stdout + result.stderr
+        if stub_download:
+            # G5c: the download path. The curl/wget stubs only record the call and fail; nothing reaches the network.
+            result.download_calls = self.network_log.read_text() if self.network_log.exists() else ""
+            return result
         self.assertFalse(self.network_log.exists(), "install.sh tried to download: " +
                          (self.network_log.read_text() if self.network_log.exists() else ""))
         return result
@@ -199,7 +203,46 @@ class FreshInstallTest(InstallShTestCase):
         self.assertFalse(self.runtime.exists())
 
 
+def pinned_release():
+    """(tag, commit) as written in install.sh; each assignment must appear exactly once."""
+    text = INSTALL.read_text()
+    tags = re.findall(r'^tag="([^"]*)"$', text, re.MULTILINE)
+    commits = re.findall(r'^commit="([^"]*)"$', text, re.MULTILINE)
+    if len(tags) != 1 or len(commits) != 1:
+        raise AssertionError(f"install.sh must set tag= and commit= exactly once, got {tags} and {commits}")
+    return tags[0], commits[0]
+
+
 class PinTest(InstallShTestCase):
+    def test_pin_shape(self):
+        # G5c step 4: before the release, `unreleased` and no commit; the release commit pins a version tag and the
+        # full 40-character SHA of the release's code commit. Nothing in between.
+        tag, commit = pinned_release()
+        if tag == "unreleased":
+            self.assertEqual(commit, "")
+        else:
+            self.assertRegex(tag, r"\Av\d+\.\d+\.\d+\Z")
+            self.assertRegex(commit, r"\A[0-9a-f]{40}\Z")
+
+    def test_download_uses_the_commit_and_codeload_only(self):
+        tag, pinned = pinned_release()
+        override = "0123456789abcdef0123456789abcdef01234567"
+        cases = [({"SKILL_GATE_COMMIT": override}, override)]
+        if pinned:
+            cases.append(({}, pinned))
+        for extra, commit in cases:
+            with self.subTest(commit=commit):
+                if self.network_log.exists():
+                    self.network_log.unlink()
+                result = self.run_install(extra, source=False, stub_download=True)
+                self.assertEqual(result.returncode, 1, result.output)
+                self.assertIn(f"cannot download '{commit}'", result.output)
+                self.assertEqual(result.download_calls.splitlines(), [
+                    f"curl -fsSL --proto =https https://codeload.github.com/MilJav11/skilleto-guard/tar.gz/{commit} "
+                    f"-o {result.download_calls.split(' -o ', 1)[1].strip()}"])
+                self.assertFalse(self.runtime.exists())
+
+    @unittest.skipUnless(pinned_release()[1] == "", "a release is pinned")
     def test_no_release_pinned_yet(self):
         result = self.run_install(source=False)
         self.assertEqual(result.returncode, 1)

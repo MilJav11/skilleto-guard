@@ -540,3 +540,274 @@ The owner reads both READMEs again before publishing.
    and the rule that publishing waits for the owner's go. All three are in the G5c section above.
 
 Next: G5c. Tests at the close: 814 OK, 3 skipped.
+
+## Status after G5c preparation (2026-12-14, waiting for the owner's OK; nothing committed)
+
+Branch `agent/20261212-093927`, base `f2bdb17`. Tests: **840 OK, 3 skipped** (was 814). Real-scanner tests
+(`SKILL_GATE_REAL_SCANNER=1`, `unshare -rn`): 3/3 OK. Mistral runs: **1**; it passed review with no Claude fix to its code.
+Publishing waits for the owner's go. Step 1 (rename) was skipped, because the name stays `skilleto-guard` for now.
+
+### 1b. `EVAL_FETCHED` linear matcher (Claude, `rules.py`, owner answer G5-3)
+
+**Timing probe before the fix.**
+- Scope: every compiled pattern in `rules.py`, `structure.py` and `claude_hook.py`, on 20 KB lines built from each
+  pattern's own tokens.
+- Script and output: a scratch folder of this session (not kept).
+- Two patterns were slow:
+  - `rules.EVAL_FETCHED[1]`: 0.42 s at 20 KB, quadratic. Fixed here.
+  - `claude_hook._PLUGIN_CLI_RE`: **cubic**. `claude plugin marketplace ` repeated to 1, 2 and 4 KB takes 0.05, 0.69 and
+    10.5 s; 20 KB took 110 s. Not fixed: it is the security-critical hook and outside 1b. See open question 1.
+- After the fix, at 490 KB per line: every pattern in `rules.py` and `structure.py` and every rule function stays under
+  0.07 s. The slowest is `REVIEWER` at 0.064 s.
+
+**Change.** `eval_fetched(text)` replaces the two-pattern search.
+- The first G4h pattern (`eval $(curl`) was already linear and is kept as `EVAL_SUBSTITUTION`.
+- The second is split into `EXEC_CALL` and `FETCH_CALL`. The search walks them with forward-only cursors: a call matches
+  when the first fetch call at or after its end comes before the first newline at or after its end. That is exactly
+  what `.*` without DOTALL allows.
+- No line-length cap.
+
+**Tests** (`EvalFetchedLinearTest`, 6):
+- the old patterns are kept verbatim as the reference;
+- equivalence on 58 hand-written tricky strings and 20,000 generated ones (fixed seed; 1897 of them match);
+- 490 KB lines in under 2 s, including the function on multi-line text;
+- a 2 MB line still matches;
+- the finding is CRITICAL and gives a BLOCK.
+
+**Red run** on HEAD's `rules.py` in a scratch copy: 3 ImportErrors, and the long-line test was killed at 60 s.
+
+**Mutation check:** `~/tools/skill-gate-calibration/2026-12-14-g5c/mutations/b1.json` and `b2.json`, 28 mutants in
+all, 23 killed. The 5 survivors are equivalent:
+- `<` to `<=` at the two places where the positions can never be equal;
+- `position = start + 1`;
+- the newline re-find at `<=`;
+- `return False` to `break`.
+
+**Calibration** (`~/tools/skill-gate-calibration/2026-12-14-g5c/`, offline, `unshare -rn`, 3 min 10 s):
+- `compare.py g5a/out g5c/out` shows **no difference** in any of the 14 checks.
+- The code hashes matched before and after the run, and executable bits were removed from the cache.
+
+### 1c. Default radar list (owner: `~/.config/skill-gate/radar/`)
+
+**`install.sh` (Claude, as the plan says).** It copies `radar/sources.json` to
+`$XDG_CONFIG_HOME/skill-gate/radar/sources.json`, or `~/.config/...` when that is unset.
+- It runs after a fresh install or an update, never in `check` mode.
+- An existing file or symlink, even a dangling one, is kept, also with `SKILL_GATE_FORCE=1`. The output says "kept your
+  radar list".
+- The list is outside the runtime and its manifest, so editing it never blocks an update.
+- If the folder cannot be written, the install still succeeds and prints a note.
+- A source without `radar/sources.json` is skipped.
+
+**`cli.py` (Mistral, run `g5c-1c-cli`, 46 s, accepted unchanged).**
+- `--sources`, `--seen` and `--out-dir` now default to `None`. A missing one comes from `radar_dir(env)`, using the `env`
+  given to `main`, never `os.environ`: `$XDG_CONFIG_HOME/skill-gate/radar`, else `$HOME/.config/skill-gate/radar`, else
+  exit 30 ("HOME is not set").
+- The digests and `seen.json` go to that folder too.
+- A missing default list is exit 30, with a hint naming `install.sh` and `--sources`, and no network call.
+- With all three flags given, no HOME is needed.
+
+**Tests.**
+- `RadarDefaultPathsTest` has 9 tests. The old checkout-default test was replaced by "the parser leaves the three paths
+  unset" plus "all three flags need no HOME".
+- `RadarDefaultListTest` has 8 tests:
+  - fresh install;
+  - `XDG_CONFIG_HOME`;
+  - an edited list survives update and force;
+  - a symlink is kept;
+  - an unwritable folder;
+  - a source without the list;
+  - `check` mode writes nothing;
+  - the installed runtime under `unshare -rn` with no flags: exit 30 for "no repository could be read", the JSON is
+    asserted, and the digest is in the config folder.
+
+**Mutation check:** `c1.json` and `c2.json`, run with `mut2.py`, which keeps `radar/` and uses a temporary HOME for every
+mutant. 18 mutants. 15 were killed at once. Two tests were then strengthened and killed 2 more:
+- a run with only `--seen`;
+- the "kept" line for a dangling symlink.
+
+The last survivor was the `chmod 644`. The chmod was removed instead: `cp` keeps the user's umask.
+
+**While working:**
+- **The red run wrote into the checkout.** Before the change, the radar CLI defaults pointed into the checkout. So the red
+  run wrote a test digest to `reports/radar-2026-12-12.md` and added a fake entry `owner/repo clean` to the ignored
+  `radar/seen.json`. Both were reverted: the file was deleted and the entry removed with `save_seen`. The 5 real entries
+  are kept. The full suite now also runs with a temporary HOME.
+- **Executor allowlist mismatch.** `tool/executor.sh` allows `install.sh`, but CLAUDE.md and this plan say it does not.
+  Claude wrote `install.sh`, as the plan says (open question 4).
+- **Bytecode in the runtime.** Running the installed runtime writes `__pycache__/` into
+  `~/.local/share/skill-gate/skill_gate/`. This was there before. The manifest covers `*.py` only (open question 3).
+
+### 1d. Independent validation (owner: option B, other repos, network approved)
+
+Report: `reports/G5c-validation.md`. The skills are the highest-ranked entries of the skills.sh all-time list from
+repositories outside the calibration set:
+- `designed-by-ai/skills design-mobile-apps`: REVIEW;
+- `heygen-com/hyperframes hyperframes-cli`: **not checkable**. Its archive is over the 50 MB `max_download_bytes`, so the
+  gate exits 30;
+- `flowkit-labs/skills reddit-automation`: overridable BLOCK (`scanner.obfuscated_text`);
+- `remotion-dev/skills remotion-best-practices`: overridable BLOCK. `PE3` x2 and `AE1` read like false positives;
+- `101-skills/superpowers ai-video-generation`: REVIEW.
+
+No rule, policy or map was changed. There were 9 network calls (5 `ls-remote` and 4 downloads; the hyperframes download
+was stopped at the limit). Scans ran offline. Both READMEs have one new paragraph in Calibration and a rewritten Radar
+section (proposals).
+
+### Release preparation
+
+**Pin test.**
+- `PinTest.test_pin_shape` accepts `unreleased` with no commit, or `vX.Y.Z` with a 40-character SHA.
+- `test_download_uses_the_commit_and_codeload_only` checks the exact `curl` call through the stub: the override commit,
+  and the pinned commit once there is one.
+- `test_no_release_pinned_yet` is skipped once a commit is pinned.
+- Checked on a scratch copy with `tag="v0.1.0"` and a SHA: all OK, 1 skipped. `tag="v0.1"` fails.
+
+**Pre-release grep of the tracked tree.**
+- No email, no `/home/denta`, no keys and no `.env` files.
+- Personal name: `Miloš` in DESIGN line 3, and the ledger user `milos` in `tests/test_state.py`.
+- Local paths: `/tmp/claude-1000/...` once in this file, and `~/tools/skill-gate-calibration` in 5 docs and reports.
+- Everything on these two lists is the owner's call (open question 5).
+- All 31 fork commits (`upstream/main..HEAD`) use `181402334+MilJav11@users.noreply.github.com` as author and committer.
+
+**Order of the release steps.** The commit `R` whose code is released cannot pin itself. So:
+1. The G5c commits end at `R`.
+2. Commit `P` changes only `install.sh` (`tag="v0.1.0"`, `commit="<R>"`).
+3. The tag `v0.1.0` goes on `P`.
+4. The installer downloads `R`. Its managed files equal those of `P`, because only `install.sh` differs.
+
+**Proposed DESIGN wording** (not edited; the owner's OK is needed):
+- Section 3: `radar/sources.json  default list of trusted repos; install.sh copies it to ~/.config/skill-gate/radar/
+  (user-editable, never replaced)`.
+- Section 6:
+  - first paragraph: "writes only the digest, `seen.json` (both in `~/.config/skill-gate/radar/`, or
+    `$XDG_CONFIG_HOME/skill-gate/radar/`) and the cache";
+  - "Input": `~/.config/skill-gate/radar/sources.json` (installed by `install.sh`, never replaced; `--sources`
+    overrides);
+  - "Output": `~/.config/skill-gate/radar/radar-YYYY-MM-DD.md` (`--out-dir` overrides);
+  - every `radar/seen.json` becomes `seen.json` in that folder (`--seen` overrides).
+
+### Release commands for the owner (run in this order, after the owner's go)
+
+Claude makes `P` and shows its diff and test run before R1. Each block is one command. `<R>` and `<P>` are the full SHAs
+Claude reports.
+
+R1. Make `main` equal to the release branch (fast-forward only; refuses anything else). The repo is still private.
+
+```sh
+git -C ~/projects/skilleto-guard push origin <P>:refs/heads/main
+```
+
+R2. Tag `P` and push the tag.
+
+```sh
+git -C ~/projects/skilleto-guard tag -a v0.1.0 -m "skill-gate v0.1.0" <P>
+```
+
+```sh
+git -C ~/projects/skilleto-guard push origin v0.1.0
+```
+
+R3. Make the repository public. gh 2.4.0 is installed, and its `repo edit` has `--visibility` but no
+`--accept-visibility-change-consequences`; newer gh requires that flag, so add it there.
+
+```sh
+gh repo edit MilJav11/skilleto-guard --visibility public
+```
+
+R4. Build the release asset from the tag (not from the working tree).
+
+```sh
+mkdir -p ~/sg-release-v0.1.0 && git -C ~/projects/skilleto-guard show v0.1.0:install.sh > ~/sg-release-v0.1.0/install.sh
+```
+
+```sh
+cd ~/sg-release-v0.1.0 && sha256sum install.sh > SHA256SUMS && cat SHA256SUMS
+```
+
+R5. Create the release from the pushed annotated tag, with both files. The notes text is a proposal: the README
+"Limits" and the G5c results.
+
+```sh
+cd ~/sg-release-v0.1.0 && gh release create v0.1.0 install.sh SHA256SUMS --repo MilJav11/skilleto-guard --title "skill-gate v0.1.0" --notes "First release of the skilleto-guard fork. Download install.sh and SHA256SUMS, check the checksum, read the script, then run it. See README (Install, Limits)."
+```
+
+R6. Download test on a clean temporary HOME (owner answer G5-5: the owner runs the downloaded installer).
+
+First clear the XDG variables for this shell, so nothing lands in the real runtime, config or cache (install.sh and
+skill-gate honour them).
+
+```sh
+unset XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME
+```
+
+```sh
+export SGT=$(mktemp -d) && mkdir "$SGT/home" && cd "$SGT" && echo "$SGT"
+```
+
+```sh
+cd "$SGT" && gh release download v0.1.0 --repo MilJav11/skilleto-guard --pattern install.sh --pattern SHA256SUMS
+```
+
+```sh
+cd "$SGT" && sha256sum -c SHA256SUMS
+```
+
+```sh
+less "$SGT/install.sh"
+```
+
+```sh
+cd "$SGT" && HOME="$SGT/home" sh install.sh
+```
+
+```sh
+mkdir "$SGT/src" && git -C ~/projects/skilleto-guard archive <R> bin policy skill_gate LICENSE | tar -x -C "$SGT/src"
+```
+
+```sh
+diff -r --exclude=__pycache__ "$SGT/src/skill_gate" "$SGT/home/.local/share/skill-gate/skill_gate" && diff "$SGT/src/policy/default.json" "$SGT/home/.local/share/skill-gate/policy/default.json" && echo SAME
+```
+
+```sh
+ls -l "$SGT/home/.config/skill-gate/radar/" && HOME="$SGT/home" "$SGT/home/.local/bin/skill-gate" --help | head -3
+```
+
+R7. The final live test: `docs/G5c-live-test.md` with `SGH="$SGT/home"`. The expected decisions are written down there
+before the run. Network only with the owner's go.
+
+### Open questions (recommended default first)
+
+1. **`_PLUGIN_CLI_RE`** in the PreToolUse hook is cubic: a 4 KB command of `claude plugin marketplace ` takes 10.5 s.
+   - Per `docs/G2-host-capabilities.md`, a timed-out hook with `onFailure: "block"` blocks. So it does not fail open; it
+     only stalls one tool call for up to the 30 s timeout. This is from the docs and was not tried live.
+   - **Default:** fix it before the tag, the same way as 1b. That means a linear matcher, equivalence and timing tests,
+     and a mutation check; `claude_hook.py` is Claude's.
+   - Alternative: list it as a known limit in v0.1.
+2. **Archives over 50 MB** (`heygen-com/hyperframes`) cannot be checked at all.
+   - **Default:** a known limit in the README "Limits" (one sentence in EN and SK). No policy change.
+3. **`__pycache__` in the runtime.** It is written at run time and is not covered by the manifest. A planted `.pyc` with
+   a matching header would go unnoticed by `SKILL_GATE_UPDATE=check`. The hook denies agent writes to the runtime
+   folder.
+   - **Default:** a known limit for v0.1. Later, run the launcher with `-B` plus a pycache prefix outside the runtime.
+4. **CLAUDE.md says `install.sh` is outside the executor allowlist, but `tool/executor.sh` allows it.**
+   - **Default:** change the CLAUDE.md line to match the script ("`skill_gate/*.py`, `bin/*` and `install.sh`").
+     Alternatively, remove `install.sh` from the script.
+5. **Personal and local data in published docs** (the grep above).
+   - **Default:** keep `Miloš` (the owner's name as the project owner) and keep the `~/tools/...` paths. They are
+     generic and contain no user name.
+   - Replace the `/tmp/claude-1000/...` in the G5b section of this file with "a temporary HOME".
+6. **Release step order.** The plan says public, then merge. I propose merge and tag while the repo is private, then
+   public, then the release. That way the public `main` never shows the old upstream state, and codeload works for R6.
+   - **Default:** R1 to R7 as listed above.
+7. **DESIGN sections 3 and 6:** apply the proposed radar wording above. **Default: yes.**
+8. **Tag namespace.** The local clone has upstream's tags `v0.2.0` to `v0.4.0`. If `origin` has them too, the fork's
+   `v0.1.0` sits below upstream's `v0.4.0` in the same list. Check with `git ls-remote --tags origin`.
+   - **Default:** keep `v0.1.0`, and say in the release notes that the older tags are upstream's.
+   - Alternative: a fork-specific tag such as `guard-v0.1.0`. That changes `test_pin_shape`, the README and R2 to R6.
+9. **Commit split.** One commit per item:
+   - 1b: `rules.py` and `tests/test_rules.py`;
+   - 1c: `install.sh`, `cli.py`, the radar tests and both READMEs' Radar sections;
+   - 1d: `reports/G5c-validation.md` and both READMEs' Calibration paragraph;
+   - release preparation: the pin and download tests, `docs/G5c-live-test.md` and this section.
+
+   The mixed files are staged with patches through `git apply --cached`, and the suite runs on each index snapshot
+   before its commit, as in G5a.
