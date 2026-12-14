@@ -9,7 +9,7 @@
 
 ## Language
 - Talk to the owner in Slovak: direct, concise, critical; say clearly what is unverified. Exact copy-pasteable commands, one per code block.
-- Code, comments, commit messages, specs and DESIGN/docs in English. The final README is Slovak (owner approves its text).
+- Code, comments, commit messages, specs and DESIGN/docs in English. README.md is English and README.sk.md is Slovak, same content; the owner approves both texts before publishing.
 
 ## Toolchain
 - **Interpreter: `~/.local/bin/python3.12` (3.12.13).** System `python3` is 3.10.12 and would silently run hooks/tests on the wrong version.

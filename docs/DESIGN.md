@@ -55,7 +55,8 @@ skilleto-guard/
   install.sh                        WSL/Linux/macOS only in v0.1 (no install.ps1)
   tool/executor.sh                  Mistral executor wrapper (dev only)
   LICENSE                           upstream MIT text and copyright kept, own line added
-  README.md                         Slovak, credits upstream
+  README.md                         English, credits upstream
+  README.sk.md                      Slovak, same content; the owner approves both texts before publishing (2026-12-14)
 ```
 
 ## 4. `skill-gate` commands
