@@ -56,11 +56,11 @@ _PROTECTED_TEXT = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (
 ))
 _DOT_DIR_RE = re.compile(_DOT_DIR + r"(?![\w-])", re.IGNORECASE)
 _SKILLS_WORD_RE = re.compile(r"(?<![\w.-])(?:skills|plugins|settings(?:\.local)?\.json)(?![\w-])", re.IGNORECASE)
-# G4f owner decision 2: `claude plugin install|enable|marketplace add` brings in skills the gate never sees. Text match within
+# G4f owner decision 2 (+ `update`, owner 2026-12-14): `claude plugin install|enable|update|marketplace add` brings in or changes skills the gate never sees. Text match within
 # one command (no `;`, `&`, `|`, newline in between), also inside `sh -c '...'`; case-insensitive (macOS file systems).
 _PLUGIN_CLI_RE = re.compile(
     r"(?<![\w.-])claude(?:-code)?(?![\w.-])[^;&|\n]*?(?<![\w-])plugins?(?![\w-])[^;&|\n]*?"
-    r"(?<![\w-])(?:install|enable|marketplace(?![\w-])[^;&|\n]*?(?<![\w-])add)(?![\w-])", re.IGNORECASE)
+    r"(?<![\w-])(?:install|enable|update|marketplace(?![\w-])[^;&|\n]*?(?<![\w-])add)(?![\w-])", re.IGNORECASE)
 _DYNAMIC = ("$(", "`", "<(", ">(")
 OVERRIDE_FLAG = "--override"
 
@@ -285,7 +285,7 @@ def _bash(command, ctx: HookContext) -> dict | None:
     if (tokens is None and _SKILLS_CLI_RE.search(command)) or any(_skills_cli_write(argv) for argv in segments):
         return _deny("Installing or changing skills with the `skills` CLI bypasses skill-gate.")
     if _PLUGIN_CLI_RE.search(command) or (tokens is not None and _PLUGIN_CLI_RE.search(" ".join(tokens))):
-        return _deny("Installing or enabling Claude Code plugins, or adding a marketplace, brings in skills that never pass "
+        return _deny("Installing, enabling or updating Claude Code plugins, or adding a marketplace, brings in skills that never pass "
                      "skill-gate; only the owner does that, with /plugin or in their own shell.")
 
     # 3. Protected paths: read-only commands only.

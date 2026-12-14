@@ -34,7 +34,8 @@ def settings_fragment(launcher: str) -> dict:
                 "Edit(~/.local/share/skill-gate/**)", "Edit(~/.cache/skill-gate/**)",
                 "Bash(npx skills add *)", "Bash(skills add *)",
                 "Edit(~/.claude/plugins/**)",  # G4f owner decisions 2 and 3
-                "Bash(claude plugin install *)", "Bash(claude plugin enable *)", "Bash(claude plugin marketplace add *)",
+                "Bash(claude plugin install *)", "Bash(claude plugin enable *)", "Bash(claude plugin update *)",
+                "Bash(claude plugin marketplace add *)",
             ])
     return {
         "permissions": {

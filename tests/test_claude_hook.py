@@ -577,6 +577,13 @@ class PluginCliHookTest(HookTestCase):
             "claude plugin install -s project formatter",
             "claude plugin install deploy-helper --marketplace your-org/plugins",
             "claude plugin enable formatter",
+            "claude plugin update formatter",
+            "claude plugin update formatter@my-marketplace --scope project",
+            "claude plugins update x",
+            "/usr/local/bin/claude plugin update x",
+            "sh -c 'claude plugin update x'",
+            "cd /tmp && claude plugin update x",
+            "CLAUDE plugin UPDATE x",
             "claude plugin marketplace add your-org/your-marketplace",
             "claude plugin marketplace add your-org/your-marketplace --scope project",
             "claude plugin marketplace --scope project add org/m",
@@ -600,6 +607,11 @@ class PluginCliHookTest(HookTestCase):
             "claude plugin uninstall formatter@your-org --scope project",
             "claude plugin marketplace list",
             "claude plugin list | grep install",
+            "claude plugin list | grep update",
+            "claude plugin list; npm update",
+            "claude plugin details update-helper",
+            "npm update",
+            "echo plugin update",
             "claude plugin list; npm install",
             "claude --version",
             "npm install",
@@ -615,6 +627,13 @@ class PluginCliHookTest(HookTestCase):
 
     def test_quoting_it_in_a_commit_message_fails_closed(self):
         self.assertEqual(self.bash('git commit -m "docs: claude plugin install is denied"'), "deny")
+        self.assertEqual(self.bash('git commit -m "docs: claude plugin update is denied"'), "deny")
+
+    def test_update_is_denied_for_the_same_reason_as_install(self):
+        # G4f follow-up (owner, 2026-12-14): `claude plugin update` changes an installed plugin's skills without the gate.
+        out = pre_tool_use({"tool_name": "Bash", "tool_input": {"command": "claude plugin update x"}}, self.ctx)
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("plugin", out["hookSpecificOutput"]["permissionDecisionReason"])
 
 
 class PluginPathsHookTest(HookTestCase):

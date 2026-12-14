@@ -42,8 +42,8 @@ Bash, in this order:
    no `$` anywhere in any quoting (G4e E1), `--override` rules of G4d R5) -> **ask**;
    anything else -> **deny** ("run it as one plain `skill-gate ...` command so Claude Code asks the owner").
 2. A skills-CLI write (`skills add|install|update|remove`, also through `npx`, `bunx`, `pnpx`, `pnpm dlx`, `yarn dlx`, `bun x`) -> deny.
-   G4f: `claude plugin install|enable` and `claude plugin marketplace add` (also `plugins`, `claude-code`, any path or letter case,
-   inside `sh -c '...'`, a commit message quoting it) -> deny; also `Bash(claude plugin install|enable|marketplace add *)` in
+   G4f: `claude plugin install|enable|update` and `claude plugin marketplace add` (also `plugins`, `claude-code`, any path or letter case,
+   inside `sh -c '...'`, a commit message quoting it) -> deny; also `Bash(claude plugin install|enable|update|marketplace add *)` in
    `permissions.deny`. `/plugin` typed by the owner and the owner's own shell are not affected.
 3. Mentions a protected path (text match, also a `.claude`/`.agents`/... folder together with the word `skills` or `settings`):
    allowed only if every subcommand is read-only (`ls cat head tail wc stat du grep egrep fgrep diff cmp sha256sum sha1sum md5sum
@@ -64,7 +64,7 @@ Runs audit for scopes project and user (project = `CLAUDE_PROJECT_DIR`, else `cw
 Host-managed folders (G3b) and plugin skills (G4f F4a: `<plugins root>/cache/<marketplace>/<plugin>/<version>/skills/*/SKILL.md`,
 root `~/.claude/plugins` or `CLAUDE_CODE_PLUGIN_CACHE_DIR`) go to the owner only, as information "not gate-controlled".
 An owner-typed `/plugin` install is not a tool call and Claude Code documents no hook event for it, so plugin skills are
-listed, never checked. A `claude plugin install|enable|marketplace add` that Claude runs through Bash is denied (rule 2).
+listed, never checked. A `claude plugin install|enable|update|marketplace add` that Claude runs through Bash is denied (rule 2).
 Plugins under `<plugins root>/synced/<id>/<plugin>/skills/` (an organization plugin on the owner's machine; layout not in the
 official docs) are listed too, marked "layout not documented".
 

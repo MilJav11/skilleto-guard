@@ -49,7 +49,7 @@ skilleto-guard/
   skill_gate/claude_hook.py         Claude Code adapter: PreToolUse guard + SessionStart audit, run as `skill-gate hook claude-code <event>`
   skill_gate/claude_settings.py     settings fragment; `skill-gate enable claude-code` merges it into .claude/settings.json
                                     (`--dry-run` prints it; no template file is kept)
-  radar/interests.json              owner's topics
+  radar/sources.json                owner's list of trusted repos (radar/seen.json: picks already shown, not tracked)
   tests/fixtures/                   inert test skills (see section 9)
   tests/                            unittest (stdlib), no network by default
   install.sh                        WSL/Linux/macOS only in v0.1 (no install.ps1)
@@ -65,10 +65,10 @@ skilleto-guard/
 | `check <source> --skill <name> [--path <folder>]` | `--path` (repo-relative, last part = name) picks one folder when a repo has several skills of that name; without it several matches are an error that lists them. Resolve to `github.com/owner/repo` + full commit SHA. Fetch into quarantine `~/.cache/skill-gate/quarantine/<sha>/<name>/` (outside every skill folder, so no agent loads it). Run checks (4.1). Print verdict JSON + short human summary + an approval token bound to SHA and tree hash. Writes nothing to skill folders. |
 | `install <source> --skill <name> [--path <folder>] --scope project\|user --token <t> [--accept-review] [--override "<reason>"]` | Re-hash the quarantined copy; refuse if the hash differs from the token. Back up any existing skill of that name. Copy. Write lock + ledger. `--override`: see 4.2. |
 | `adopt <path> [--project <dir>] [--token <t>] [--accept-review] [--override "<reason>"]` | Register, in place, a skill folder that already lies directly in `<project>/.claude/skills/<name>` or `~/.claude/skills/<name>` (G4e). A copy in the cache gets the checks of 4.1 steps 2-4 with the same policy, floors and override rules. PASS registers at once; REVIEW and BLOCK are refused with the check result and a token bound to name and tree hash (own domain, never valid for `install`), and a second run needs that token plus `--accept-review` or `--override`. Host-managed folders, symlinks, names already in the lock and name collisions (4.3) are refused; the tree hash before the copy, of the copy and after the checks must match. Lock and ledger record `local:<path>` and the tree hash. Behind the owner's permission prompt like `install`. |
-| `uninstall <name>` | Remove using the lock entry; restore backup if one exists; ledger line. |
+| `uninstall <name> --scope project\|user` | Remove using the lock entry; restore backup if one exists; ledger line. An adopted skill (`local:` source) is never deleted: its folder is moved to `~/.cache/skill-gate/backups/<name>-<timestamp>/` and the ledger line names that path; if the move fails, the lock entry stays (G4f F1). |
 | `list` | Installed skills from the lock with verdicts. |
 | `audit` | Compare skill folders against the lock: untracked skills, drifted files (hash changed after install), missing entries. Non-zero exit on any problem. |
-| `try <source> --skill <name>` | Install a checked skill into a throwaway project `/tmp/skill-try-<id>/.claude/skills/` and print the command to start a session there, plus the cleanup command. Never touches real skill folders. |
+| `try <source> --skill <name> [--path <folder>] [--accept-review]` | `check`, then install a PASS (or a REVIEW with `--accept-review`; never a BLOCK, no override) into a new `/tmp/skill-try-<random>/.claude/skills/` with its own lock and ledger, and write the skill-gate enforcement settings into that project too (hooks and rules apply once its workspace is trusted). Prints `cd <dir>`, `claude` and `rm -rf <dir>`. Never touches real skill folders or the user scope. Behind the owner's permission prompt. Not a sandbox: the trial session runs with the owner's permissions (G4f F2). |
 | `radar` | Section 6. |
 
 ### 4.1 Checks, in order
@@ -131,7 +131,7 @@ Three verdicts. Fail closed: a scanner error is BLOCK, not PASS.
 - `skill-gate.lock.json` (machine-readable, per scope; not `skills-lock.json`, which the Skills CLI writes): name, frontmatter name (`skill_name`, G4e), source, SHA, repo path of the skill folder (`skill_path`), tree hash, scope, path, installed_at, verdict, scanner names and versions, and `override` when one was used. An adopted folder has source `local:<path>`, SHA = tree hash and an empty `skill_path`.
 - Name collisions (G4e E3): `install` and `adopt` refuse a skill whose folder name or frontmatter name equals (ignoring case) the folder or frontmatter name of another skill in either scope: lock entries and every folder in `.claude/skills` and `.agents/skills` (tracked, untracked, host-managed; SKILL.md read as data). Replacing the same target folder is not a collision.
 - `skills-ledger.md` (human-readable): one line per install, adopt, uninstall or override: date, skill, source@SHA (`local:<path>@<tree hash>` for adopt), verdict, who approved.
-- Backups: `~/.cache/skill-gate/backups/<name>-<timestamp>/` before any overwrite.
+- Backups: `~/.cache/skill-gate/backups/<name>-<timestamp>/` before any overwrite, and for an adopted skill on uninstall (G4f F1).
 
 ## 5. Enforcement in hosts
 
@@ -141,25 +141,25 @@ Adapter: `skill_gate/claude_hook.py` and `skill_gate/claude_settings.py`, enable
 `skill-gate enable claude-code --project <dir>` (merges into `<dir>/.claude/settings.json`, keeps a backup, refuses if `disableAllHooks`
 is set). Facts behind it: `docs/G2-host-capabilities.md`; rules in detail: `docs/G2-enforcement.md`.
 
-- `permissions.ask` for `Bash(skill-gate install *)`, `Bash(skill-gate uninstall *)`, `Bash(skill-gate enable *)`: Claude Code asks the owner,
+- `permissions.ask` for `Bash(skill-gate install *)`, `Bash(skill-gate adopt *)`, `Bash(skill-gate uninstall *)`, `Bash(skill-gate enable *)`, `Bash(skill-gate try *)`: Claude Code asks the owner,
   in every permission mode, and no hook can override it.
 - `permissions.deny` `Edit(...)` rules for skill folders (`.claude`, `.agents`, `.gemini`, `.opencode`, `.codex` `/skills`, any depth and in
   home; `~/.config/opencode/skills`), `.claude/settings*.json`, `skill-gate.lock.json`, `skills-ledger.md` and the skill-gate runtime and
-  cache dirs; also `Bash(npx skills add *)`, `Bash(skills add *)`. Deny rules block in every mode and also cover analyzable Bash redirects and `tee`.
+  cache dirs; also `Edit(~/.claude/plugins/**)`, `Bash(npx skills add *)`, `Bash(skills add *)`, `Bash(claude plugin install *)`, `Bash(claude plugin enable *)`, `Bash(claude plugin update *)`, `Bash(claude plugin marketplace add *)`. Deny rules block in every mode and also cover analyzable Bash redirects and `tee`.
 - PreToolUse hook `skill-gate hook claude-code pre-tool-use`, matcher `Bash|Write|Edit|MultiEdit|NotebookEdit`, `onFailure: "block"`:
-  - skill-gate `install|uninstall|enable` only as one plain `skill-gate ...` command (then `ask`); any other form (full path, wrapper,
+  - skill-gate `install|adopt|uninstall|enable|try` only as one plain `skill-gate ...` command (then `ask`), and any `$` in such a command is denied; any other form (full path, wrapper,
     `python -m`, `&&`, `;`, `|`, redirect, substitution) is denied, so the ask rule cannot be sidestepped;
-  - skills-CLI writes (`skills add|install|update|remove`, also via `npx`, `bunx`, `pnpm dlx`, ...) are denied;
-  - a Bash command that mentions a protected path may only use read-only commands; Write/Edit/NotebookEdit to a protected path
+  - skills-CLI writes (`skills add|install|update|remove`, also via `npx`, `bunx`, `pnpm dlx`, ...) are denied, and so are `claude plugin install|enable|update` and `claude plugin marketplace add` (text match, also inside `sh -c`), because they bring in or change skills the gate never sees;
+  - a Bash command that mentions a protected path (skill folders, and Claude Code's plugins folder `~/.claude/plugins` or `CLAUDE_CODE_PLUGIN_CACHE_DIR`) may only use read-only commands; Write/Edit/NotebookEdit to a protected path
     (also through a symlink, any letter case) is denied;
   - any error in the hook blocks the call (exit 2).
 - SessionStart hook `skill-gate hook claude-code session-start` runs `skill-gate audit` for the project and user scopes and shows problems to
-  the owner (`systemMessage`) and to Claude (`additionalContext`); it never blocks the session.
+  the owner (`systemMessage`) and to Claude (`additionalContext`); it never blocks the session. Skills that come with Claude Code plugins are listed to the owner only, as "plugin-managed, not gate-controlled" (documented cache layout, plus `plugins/synced/*` marked "layout not documented").
 - The hook command is the absolute path of the runtime that ran `enable`; each machine runs `enable` itself.
 
 Honest limits, to be written in README and SKILL.md: the hook reads command text, so `python3 -c` with a computed path, `eval` or
 `base64 ... | sh` can still write. It stops accidents and naive injections; it is not a sandbox. `audit` catches bypasses after the fact.
-Hooks run only after the workspace trust dialog is accepted. The real boundary stays `ai-safe` (no git credentials, agent branch), diff
+Skills from Claude Code plugins never pass the gate: an owner's `/plugin` install is invisible to hooks (there is no hook event for it), and `audit` can only list them as plugin-managed. Hooks run only after the workspace trust dialog is accepted. The real boundary stays `ai-safe` (no git credentials, agent branch), diff
 review and the human prompt.
 
 ### Vibe CLI executor
