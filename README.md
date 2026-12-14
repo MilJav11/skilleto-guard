@@ -160,6 +160,16 @@ what Skilleto is built to do:
   agent's skill folders. It runs the Skills CLI only after you consent, and it
   overwrites an existing skill only with your separate approval and a backup.
 
+## Čo skill-gate nezachytí
+
+**Prístupové údaje z prostredia odoslané po sieti.** Ani pravidlá skill-gate, ani SkillSpector v statickom režime
+nesledujú, kam dáta tečú. Skript, ktorý si prečíta kľúč z premennej prostredia a pošle ho po sieti, preto nemusí dostať
+žiadny nález. Príklad: oficiálny skill `claude-api` (anthropics/skills) obsahuje
+`shared/latency-optimization/latency_probe.py`, ktorý číta `ANTHROPIC_API_KEY` a volá API, a nedostane žiadny nález.
+Pravidlo `rule.env_credential_network` (MEDIUM, REVIEW) je len upozornenie, nie detekcia. Zachytí iba priame čítanie
+premennej, ktorej meno obsahuje KEY, TOKEN, SECRET, PASSWORD alebo CREDENTIAL, a to len v skripte, ktorý používa sieť.
+Meno uložené v premennej nezachytí. Skripty v skille s verdiktom REVIEW si preto vždy prečítaj sám.
+
 ## What Skilleto is not
 
 Skilleto is **not** a new skill marketplace, a replacement for existing agents, or a mechanism for silently executing untrusted code. It is a **capability-management layer** that helps an agent use the right tools at the right time — and know when not to add more.

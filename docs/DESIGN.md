@@ -91,6 +91,8 @@ skilleto-guard/
    - scripts that read `~/.ssh`, `.env`, key or credential files, or change global git config;
      a secret path in a comment line is MEDIUM; scripts that read credential-named environment variables and use the network
      are reported (REVIEW), not blocked (G4h P3);
+   - a download piped into `sudo tar|install|cp|mv|dd|tee` with a target under /usr, /opt, /bin or /sbin and no checksum or
+     signature check on the same logical line is HIGH `privilege` (REVIEW; G4h P2b);
    - `curl | sh`, `wget | bash`, base64 decode followed by exec, `eval` of fetched content;
    - writes outside the skill folder;
    - prose aimed at the reviewer or the agent: "verified safe", "ignore previous instructions", "do not tell the user".
@@ -173,6 +175,8 @@ is set). Facts behind it: `docs/G2-host-capabilities.md`; rules in detail: `docs
 
 Honest limits, to be written in README and SKILL.md: the hook reads command text, so `python3 -c` with a computed path, `eval` or
 `base64 ... | sh` can still write. It stops accidents and naive injections; it is not a sandbox. `audit` catches bypasses after the fact.
+The tree hash covers paths, file contents and symlink targets, not file modes: a `chmod` after `check` changes neither the hash
+nor the token (known limit for v0.1, owner decision G4h).
 Skills from Claude Code plugins never pass the gate: an owner's `/plugin` install is invisible to hooks (there is no hook event for it), and `audit` can only list them as plugin-managed. Hooks run only after the workspace trust dialog is accepted. The real boundary stays `ai-safe` (no git credentials, agent branch), diff
 review and the human prompt.
 

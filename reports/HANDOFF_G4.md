@@ -1185,3 +1185,17 @@ Minor notes:
 - The digest line keeps the finding count and the "top:" part around the owner's "e.g." format.
 - The H8 run came before the `_logical_lines` refactor; the output is identical.
 - `docs/G1-skill-gate.md:17` ("no overrides") has been stale since G4d. It is a historical phase doc and was not changed.
+
+## G4h owner answers (2026-12-14) and close of G4
+
+G4h approved and committed as `7bf0af8` ("Apply G4h rule calibration (P1-P6', P2b, radar fixes)").
+1. P2b stays REVIEW (HIGH `privilege`).
+2. Joined-line `pipe_to_shell`: yes, a small G5 task (G5a).
+3. `PIPE_SHELL` performance: yes, a G5 task (G5a).
+4. The P2b sentence is applied to DESIGN 4.1 step 3.
+5. The H7 text is applied to README.md now, as the section "Čo skill-gate nezachytí". The owner does the final read before
+   publishing in G5; G5b carries it into README.sk.md and an English version into README.md.
+6. The owner updates the installed runtime after the commit.
+7. "The tree hash ignores file modes" is a known limit for v0.1, recorded in DESIGN 5 (honest limits). No code change.
+
+G4 is complete. The plan for G5 is in `reports/HANDOFF_G5.md`.
