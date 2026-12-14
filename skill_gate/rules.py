@@ -12,10 +12,18 @@ SCRIPT_SUFFIXES = (".sh", ".bash", ".zsh", ".py", ".js", ".mjs", ".cjs", ".ts", 
 
 # G4h P2 (owner, 2026-12-14): at least one non-space argument between the downloader and the pipe; a bare
 # "curl | sh" (a mention, no source) does not match. Still CRITICAL in every file type.
-PIPE_SHELL = tuple(re.compile(p, re.IGNORECASE) for p in (
-    r"\b(curl|wget)\b\s+[^\s|][^\n|]*\|\s*(sudo\s+)?(ba|z|da)?sh\b",
-    r"\b(irm|iwr|invoke-webrequest|invoke-restmethod)\b\s+[^\s|][^\n|]*\|\s*(iex|invoke-expression)\b",
-))
+# G5a A2: the G4h patterns were `\b(curl|wget)\b\s+[^\s|][^\n|]*\|\s*(sudo\s+)?(ba|z|da)?sh\b` and the irm/iex twin.
+# `[^\n|]*` cannot cross a pipe, so a match always uses the first pipe after the downloader's argument; searching from
+# every downloader to that pipe was quadratic (~100 s for one 490 KB line of "curl a curl a ..."). Now each pipe is
+# looked at once: the shell part must match at the pipe, and the text since the previous pipe must hold a downloader
+# whose argument starts after the last newline there. Same strings as before (tests/test_rules.py keeps the old
+# patterns as the reference); no line-length cap, because a cap fails open.
+PIPE_SHELL = (
+    (re.compile(r"\b(?:curl|wget)\b\s+(?=[^\s|])", re.IGNORECASE),
+     re.compile(r"\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b", re.IGNORECASE)),
+    (re.compile(r"\b(?:irm|iwr|invoke-webrequest|invoke-restmethod)\b\s+(?=[^\s|])", re.IGNORECASE),
+     re.compile(r"\|\s*(?:iex|invoke-expression)\b", re.IGNORECASE)),
+)
 # G4h P2b: a download piped into a sudo install command with a target under a system folder, on one logical line
 # (backslash-continued lines joined), with no checksum or signature check on that logical line. Three searches in
 # order instead of one pattern with nested ".*", which backtracks badly on long lines.
@@ -128,6 +136,20 @@ def _html_comment_lines(lines: list[str]) -> set[int]:
     return hidden
 
 
+def pipe_to_shell(text: str, pairs=PIPE_SHELL) -> bool:
+    """G5a A2: a download piped into a shell (see PIPE_SHELL), in time linear in len(text)."""
+    previous = 0
+    while (pipe := text.find("|", previous)) >= 0:
+        for downloader, shell in pairs:
+            if shell.match(text, pipe):
+                # The argument must start after the last newline before the pipe (the old `[^\n|]*`).
+                line_start = text.rfind("\n", previous, pipe) + 1
+                if any(m.end() >= line_start for m in downloader.finditer(text, previous, pipe)):
+                    return True
+        previous = pipe + 1
+    return False
+
+
 def _sudo_install(text: str) -> bool:
     download = DOWNLOAD.search(text)
     sudo = SUDO_INSTALL.search(text, download.end()) if download else None
@@ -193,7 +215,7 @@ def scan_rules(root: Path, frontmatter: dict[str, str]) -> list[Finding]:
         hidden = None if entry.path == "SKILL.md" else _html_comment_lines(lines)
         for lineno, line in enumerate(lines, 1):
             code = bool(is_script) and not _is_comment(suffix, lineno, line)
-            if any(p.search(line) for p in PIPE_SHELL):
+            if pipe_to_shell(line):
                 add("rule.pipe_to_shell", "CRITICAL", "remote_code_execution", entry.path, lineno, line)
             if any(p.search(line) for p in EVAL_FETCHED):
                 add("rule.eval_fetched", "CRITICAL", "remote_code_execution", entry.path, lineno, line)

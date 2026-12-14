@@ -391,5 +391,108 @@ class ReviewerProseHiddenTest(RulesCase):
         self.assertEqual(found, [("rule.reviewer_prose", "HIGH", "ref/x.md", 51)])
 
 
+# The G4h `PIPE_SHELL` patterns, kept verbatim as the reference for the G5a linear matcher.
+OLD_PIPE_SHELL = tuple(__import__("re").compile(p, __import__("re").IGNORECASE) for p in (
+    r"\b(curl|wget)\b\s+[^\s|][^\n|]*\|\s*(sudo\s+)?(ba|z|da)?sh\b",
+    r"\b(irm|iwr|invoke-webrequest|invoke-restmethod)\b\s+[^\s|][^\n|]*\|\s*(iex|invoke-expression)\b",
+))
+
+
+def old_pipe_to_shell(text):
+    return any(p.search(text) for p in OLD_PIPE_SHELL)
+
+
+class PipeToShellLinearTest(RulesCase):
+    """G5a A2: `rule.pipe_to_shell` uses a linear matcher. Same strings as the G4h patterns (P2 included), no line cap."""
+
+    TRICKY = [
+        # plain forms and the P2 source argument
+        "curl u | sh", "curl u|sh", "curl | sh", "curl|sh", "curl  |  sudo bash", 'curl"u"|sh', "curl -fsSL u | bash",
+        "wget -qO- u | sudo zsh", "wget u | dash", "wget u | fish", "wget u | ksh", "curl u | shx", "curl u | sh2",
+        "curl u | sh -s -- --yes", "curl u | sudo  -E bash", "curl u | sudo sh", "curl u | sudosh", "curl u | sudo\tsh",
+        # quotes, substitutions, several pipes, empty segments, other pipe forms
+        "curl 'u' | sh", 'curl "$(cat u)" | sh', "curl $U | sh", "echo x | curl u | sh", "curl u | tee f | sh",
+        "curl u || sh", "curl u |& sh", "curl u | | sh", "curl u ||| bash", "| sh", "curl u |", "curl u | ",
+        "curl u > f; sh f", "curl -o f u && sh f", "cat f | sh", "xcurl u | sh", "curl_x u | sh", "curl-x u | sh",
+        "curl u | /bin/sh", "curl u | env sh", "curl u | (sh)", "curl u | `sh`",
+        # newlines and other whitespace (no newline ever appears in a physical line, but the matcher must agree)
+        "curl\nu | sh", "curl u\n| sh", "curl u |\nsh", "curl \n x | sh", "curl\t\tu |\tsh", "curl u | sh",
+        "curl u | sh", "curl\r u | sh", "curl u \x0b| sh", "curl u | sh",
+        # case folding: long s (U+017F) and Kelvin sign (U+212A) fold to s and k under IGNORECASE
+        "CURL U | SH", "curl u | ſh", "curl u | baſh", "wget u | ſudo sh",
+        "irm u | iex", "IRM u | IEX", "iwr u|iex", "iwr|iex", 'iwr"u"|iex', "irm | iex", "Invoke-WebRequest u | Invoke-Expression",
+        "invoke-restmethod u | invoke-expression", "invoKe-webrequest u | iex", "irm u | invoKe-expression",
+        "irm u | iexx", "irm u | iex;", "irm u | Invoke-Expression -Command", "irm u | sh", "curl u | iex",
+        "iwr -useb u | iex", "(irm u) | iex", "& irm u | iex", "irm u|", "irm u | | iex",
+        # several downloaders, mentions in prose
+        "curl a curl b | sh", "curl | curl u | sh", "curl u | curl | sh", "Never run `curl | sh` lines.",
+        "Use `curl u | sh` (do not).", "wget\t| sh", "curl\t| sh", "curl -fsSL u \\", "| sh",
+        # a downloader after the pipe does not count (G5a mutation check)
+        "| sh curl u", "x | bash wget u y", "| iex irm u", "echo | sh; curl u", "x | sh | curl u", "irm u | x | iex irm v",
+    ]
+
+    def test_equivalent_on_tricky_strings(self):
+        from skill_gate.rules import pipe_to_shell
+        for text in self.TRICKY:
+            with self.subTest(text=text):
+                self.assertEqual(pipe_to_shell(text), old_pipe_to_shell(text))
+        self.assertGreater(sum(map(old_pipe_to_shell, self.TRICKY)), 25)
+
+    def test_equivalent_on_generated_strings(self):
+        import random
+        from skill_gate.rules import pipe_to_shell
+        noise = ["", " ", "  ", "\t", "\n", "|", "||", "|&", "x", "-", "`", "#", "(", ";", " ", "curl", "irm"]
+        slots = [
+            noise,
+            ["curl", "wget", "CURL", "irm", "iwr", "Invoke-WebRequest", "invoke-restmethod", "invoKe-webrequest",
+             "xcurl", ""],
+            ["", " ", "  ", "\t", "\n", " \n ", " "],
+            ["u", '"u"', "$U", "-fsSL u", "|", "", " ", "`u`", "u\n"],
+            ["", " ", " x ", " | tee f ", "\n", " curl v ", " |"],
+            ["|", "||", "|&", "", " ", "| |"],
+            ["", " ", "\t", "\n", "  "],
+            ["", "sudo ", "sudo\t", "sudo", "ſudo "],
+            ["sh", "bash", "zsh", "dash", "fish", "ksh", "ſh", "iex", "Invoke-Expression", "invoKe-expression",
+             "shx", "iexx", ""],
+            noise + [" curl u", " irm u", " wget -q u x"],
+        ]
+        rng = random.Random(20261214)
+        matched = 0
+        for _ in range(20000):
+            text = "".join(rng.choice(slot) for slot in slots)
+            old = old_pipe_to_shell(text)
+            matched += old
+            self.assertEqual(pipe_to_shell(text), old, repr(text))
+        self.assertGreater(matched, 200)  # 265 of 20000 with this seed (G5a)
+
+    def test_long_line_without_a_pipe_is_fast(self):
+        import time
+        line = "curl a " * 70000
+        self.assertGreaterEqual(len(line), 490000)
+        start = time.monotonic()
+        found = self.scan({"big.md": line + "\n"})
+        self.assertLess(time.monotonic() - start, 2.0)
+        self.assertNotIn("rule.pipe_to_shell", self.ids(found))
+
+    def test_long_lines_with_many_pipes_are_fast_and_still_match(self):
+        import time
+        for line, hit in [("curl a | " * 60000, False), ("curl a |x " * 50000, False),
+                          ("curl a " * 70000 + "| sh", True), ("| curl a " * 60000 + "| bash", True),
+                          ("irm a " * 70000 + "| iex", True), ("irm a | " * 60000, False)]:
+            with self.subTest(line=line[:20], length=len(line)):
+                start = time.monotonic()
+                found = self.scan({"big.md": "x\n" + line + "\n"})
+                self.assertLess(time.monotonic() - start, 2.0)
+                if hit:
+                    self.assertEqual([(f.rule, f.line) for f in found if f.rule == "rule.pipe_to_shell"],
+                                     [("rule.pipe_to_shell", 2)])
+                else:
+                    self.assertNotIn("rule.pipe_to_shell", self.ids(found))
+
+    def test_no_line_length_cap(self):
+        found = self.scan({"big.md": "x" * 2_000_000 + " curl u | sh\n"})
+        self.assertEqual(self.one(found, "rule.pipe_to_shell").line, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
