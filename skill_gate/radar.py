@@ -422,19 +422,27 @@ def select(config: RadarConfig, discovery: Discovery, rt, project, seen: dict) -
                 updates.append(Candidate("update", snapshot.repo, name, skill_path, snapshot.sha, scope, installed_sha))
     picks: list[Candidate] = []
     picked: set[str] = set()
-    for snapshot in discovery.snapshots:
-        if snapshot.sha is None or snapshot.error is not None or snapshot.truncated:
-            continue
-        for name, path in snapshot.skills:
+    # Round-robin over repos (G4g G1): one pick per repo per round, folders in path order inside a repo.
+    rotation = [(snapshot, 0) for snapshot in discovery.snapshots
+                if snapshot.sha is not None and snapshot.error is None and not snapshot.truncated]
+    while rotation and len(picks) < config.max_picks:
+        still_running = []
+        for snapshot, cursor in rotation:
+            skills = snapshot.skills
+            while cursor < len(skills):
+                name, path = skills[cursor]
+                cursor += 1
+                lowered = name.lower()
+                if lowered in installed or lowered in picked or (snapshot.repo.lower(), name) in seen:
+                    continue
+                picked.add(lowered)
+                picks.append(Candidate("new", snapshot.repo, name, path, snapshot.sha, None, None))
+                break
+            if cursor < len(skills):
+                still_running.append((snapshot, cursor))
             if len(picks) >= config.max_picks:
                 break
-            lowered = name.lower()
-            if lowered in installed or lowered in picked or (snapshot.repo.lower(), name) in seen:
-                continue
-            picked.add(lowered)
-            picks.append(Candidate("new", snapshot.repo, name, path, snapshot.sha, None, None))
-        if len(picks) >= config.max_picks:
-            break
+        rotation = still_running
     return Selection(updates=updates, picks=picks)
 
 

@@ -240,6 +240,39 @@ class RunTest(RadarCase):
         self.assertIn("2 of 2", text)
         self.assertEqual(sorted(load_seen(self.seen)), [("owner/repo", "clean"), ("owner/repo", "frontmatter-hooks")])
 
+    # ---- G4g G1: rotation across repos over consecutive runs ----
+
+    def two_repos(self, **sources):
+        self.publish_many("clean", "noisy-legit", repo="a/one", sha=SHA)
+        self.publish_many("frontmatter-hooks", "injection", repo="b/two", sha=SHA2)
+        self.write_sources(repos=("a/one", "b/two"), **sources)
+
+    def shown(self, result):
+        return [(c.candidate.repo, c.candidate.name) for c in result.cards]
+
+    def test_consecutive_runs_rotate_over_repos_and_never_repeat_a_pick(self):
+        self.two_repos(max_picks=2)
+        _, first = self.run_it()
+        _, second = self.run_it()
+        _, third = self.run_it()
+        self.assertEqual(self.shown(first), [("a/one", "clean"), ("b/two", "frontmatter-hooks")])
+        self.assertEqual(self.shown(second), [("a/one", "noisy-legit"), ("b/two", "injection")])
+        self.assertEqual(self.shown(third), [])
+        self.assertEqual(first.unchecked + second.unchecked + third.unchecked, [])
+        self.assertEqual(sorted(load_seen(self.seen)), [("a/one", "clean"), ("a/one", "noisy-legit"),
+                                                        ("b/two", "frontmatter-hooks"), ("b/two", "injection")])
+
+    def test_a_pick_left_unchecked_by_max_checks_comes_back_first_next_run(self):
+        self.two_repos(max_picks=3, budget={"max_checks": 2})
+        _, first = self.run_it()
+        self.assertEqual(self.shown(first), [("a/one", "clean"), ("b/two", "frontmatter-hooks")])
+        self.assertEqual([(c.repo, c.name) for c in first.unchecked], [("a/one", "noisy-legit")])
+        self.assertNotIn(("a/one", "noisy-legit"), load_seen(self.seen))
+        _, second = self.run_it()
+        self.assertEqual(self.shown(second), [("a/one", "noisy-legit"), ("b/two", "injection")])
+        self.assertEqual(second.unchecked, [])
+        self.assertEqual(len(load_seen(self.seen)), 4)
+
     def entry(self, name, sha=OLD, scope="project"):
         return {"name": name, "skill_name": name, "source": "github.com/owner/repo", "sha": sha, "skill_path": f"skills/{name}",
                 "scope": scope, "path": str(self.project / ".claude" / "skills" / name), "tree_hash": "0" * 64,

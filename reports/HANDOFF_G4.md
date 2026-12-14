@@ -859,3 +859,18 @@ or the override logic without the owner's OK; the report goes to `reports/G4g-ru
   5. Report format: a table skill x finding group x file:line x rule x current verdict x proposed treatment, then the proposals, then the verdicts after
      the proposals as a what-if (computed by hand or by a throwaway script on a COPY; the repo's rules stay unchanged).
 - Then stop at the G4g checkpoint with the report and the owner questions (each with a recommended default).
+
+## Status after G4g (2026-12-14, not committed; waiting for the owner's OK)
+
+- G1 done: `radar.select` picks round-robin across repos (M run g4g-g1-a, exit 0, no Claude fix). 13 new tests, one test renamed and
+  one assertion changed to the rotation order. Mutation check 17/17 caught. Tests: 690 OK, 3 skipped. DESIGN section 6 sentence
+  proposed, not applied.
+- G2 done as analysis only: `reports/G4g-rules-calibration.md`.
+  - No rule, policy, floor, mapping or override logic changed.
+  - The calibration re-run of the 12 earlier skills is identical to G4e.
+  - The task premise was wrong: "x21 / x3" are category group counts. claude-api has 1 `rule.exfiltration`, 1 `rule.pipe_to_shell`,
+    3 `rule.reviewer_prose`, 4 `rule.secret_paths` HIGH, 3 `structure.minified` and a `scanner.error`.
+  - What-if: canvas-design becomes REVIEW with P1. claude-api stays a non-overridable BLOCK unless own HIGH rules become overridable
+    (P6/P6'), and even then it is BLOCK.
+  - Broad P6 would make the `injection` reference fixture overridable, so P6' is recommended.
+  - Owner questions 1-11 are at the end of the report.

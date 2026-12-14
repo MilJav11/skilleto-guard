@@ -343,16 +343,98 @@ class InstalledAndSelectTest(TempDirTest):
     def pick(self, config_, *snaps, seen=None):
         return select(config_, self.discovery(*snaps), self.rt, self.project, seen or {})
 
-    def test_new_picks_follow_repo_order_then_path_and_carry_everything_the_check_needs(self):
+    def test_new_picks_rotate_over_repos_in_config_order_and_carry_everything_the_check_needs(self):
+        # G4g G1: one pick per repo per round, repos in config order, folders in path order inside a repo.
         cfg = config("b/two", "a/one")
         out = self.pick(cfg, self.snap("b/two", [("alpha", "skills/alpha"), ("zeta", "skills/zeta")]),
                         self.snap("a/one", [("pdf", "pdf")], sha=SHA2))
         self.assertEqual(out.updates, [])
         self.assertEqual(out.picks, [
             Candidate("new", "b/two", "alpha", "skills/alpha", SHA, None, None),
-            Candidate("new", "b/two", "zeta", "skills/zeta", SHA, None, None),
             Candidate("new", "a/one", "pdf", "pdf", SHA2, None, None),
+            Candidate("new", "b/two", "zeta", "skills/zeta", SHA, None, None),
         ])
+
+    @staticmethod
+    def skills(prefix, count):
+        return [(f"{prefix}-{i}", f"skills/{prefix}-{i}") for i in range(count)]
+
+    def test_four_repos_with_three_skills_each_give_one_per_repo_then_the_second_round(self):
+        cfg = config("r/one", "r/two", "r/three", "r/four", max_picks=5)
+        out = self.pick(cfg, *(self.snap(repo, self.skills(repo[2:], 3)) for repo in cfg.repos))
+        self.assertEqual([(c.repo, c.name, c.path) for c in out.picks], [
+            ("r/one", "one-0", "skills/one-0"), ("r/two", "two-0", "skills/two-0"), ("r/three", "three-0", "skills/three-0"),
+            ("r/four", "four-0", "skills/four-0"), ("r/one", "one-1", "skills/one-1"),
+        ])
+
+    def test_a_repo_with_fewer_candidates_drops_out_of_the_rotation(self):
+        cfg = config("a/one", "b/two", "c/three", max_picks=5)
+        out = self.pick(cfg, self.snap("a/one", self.skills("a", 3)), self.snap("b/two", self.skills("b", 1)),
+                        self.snap("c/three", self.skills("c", 2)))
+        self.assertEqual([c.name for c in out.picks], ["a-0", "b-0", "c-0", "a-1", "c-1"])
+
+    def test_all_candidates_are_taken_when_there_are_fewer_than_max_picks(self):
+        cfg = config("a/one", "b/two", max_picks=5)
+        out = self.pick(cfg, self.snap("a/one", self.skills("a", 3)), self.snap("b/two"))
+        self.assertEqual([c.name for c in out.picks], ["a-0", "a-1", "a-2"])
+
+    def test_a_repo_with_an_error_a_truncated_tree_or_no_sha_drops_out_of_the_rotation(self):
+        cfg = config("a/one", "b/two", "c/three", "d/four", "e/five", max_picks=5)
+        out = self.pick(cfg, self.snap("a/one", self.skills("a", 2), error="HTTP 500"),
+                        self.snap("b/two", self.skills("b", 2), truncated=True),
+                        self.snap("c/three", self.skills("c", 2)),
+                        self.snap("d/four", self.skills("d", 2), sha=None),
+                        self.snap("e/five", self.skills("e", 1)))
+        self.assertEqual([c.name for c in out.picks], ["c-0", "e-0", "c-1"])
+
+    def test_a_duplicate_name_goes_to_the_repo_whose_turn_comes_first(self):
+        # r/one's turn for "dup" is in round 2, r/two's is in round 1: r/two wins, r/one has nothing left.
+        cfg = config("r/one", "r/two", max_picks=5)
+        out = self.pick(cfg, self.snap("r/one", [("a-first", "skills/a-first"), ("dup", "skills/dup")]),
+                        self.snap("r/two", [("dup", "x/dup"), ("b-second", "skills/b-second")]))
+        self.assertEqual([(c.repo, c.name, c.path) for c in out.picks],
+                         [("r/one", "a-first", "skills/a-first"), ("r/two", "dup", "x/dup"), ("r/two", "b-second", "skills/b-second")])
+
+    def test_names_compare_case_insensitively_across_repos(self):
+        cfg = config("r/one", "r/two", max_picks=5)
+        out = self.pick(cfg, self.snap("r/one", [("Tool", "skills/Tool")]), self.snap("r/two", [("tool", "skills/tool"), ("b", "skills/b")]))
+        self.assertEqual([(c.repo, c.name) for c in out.picks], [("r/one", "Tool"), ("r/two", "b")])
+
+    def test_a_skipped_candidate_does_not_cost_its_repo_the_turn(self):
+        # r/two's first folder is taken (duplicate), seen or installed: r/two still gives its next candidate in the same round.
+        self.skill_folder(self.project / ".claude" / "skills", "inst")
+        cfg = config("r/one", "r/two", max_picks=3)
+        out = self.pick(cfg, self.snap("r/one", [("dup", "skills/dup"), ("a-1", "skills/a-1"), ("a-2", "skills/a-2")]),
+                        self.snap("r/two", [("dup", "skills/dup"), ("inst", "skills/inst"), ("old", "skills/old"), ("b-1", "skills/b-1")]),
+                        seen={("r/two", "old"): SHA})
+        self.assertEqual([(c.repo, c.name) for c in out.picks], [("r/one", "dup"), ("r/two", "b-1"), ("r/one", "a-1")])
+
+    def test_seen_and_installed_skills_are_skipped_inside_the_rotation(self):
+        self.skill_folder(self.paths.home / ".claude" / "skills", "b-0")
+        cfg = config("a/one", "b/two", max_picks=5)
+        out = self.pick(cfg, self.snap("a/one", self.skills("a", 3)), self.snap("b/two", self.skills("b", 3)),
+                        seen={("a/one", "a-0"): SHA, ("b/two", "b-2"): SHA})
+        self.assertEqual([(c.repo, c.name) for c in out.picks], [("a/one", "a-1"), ("b/two", "b-1"), ("a/one", "a-2")])
+
+    def test_seen_is_per_repo_inside_the_rotation(self):
+        # Seen as ("a/one", "x") does not hide "x" in b/two.
+        cfg = config("a/one", "b/two", max_picks=5)
+        out = self.pick(cfg, self.snap("a/one", [("x", "skills/x")]), self.snap("b/two", [("x", "skills/x")]),
+                        seen={("a/one", "x"): SHA})
+        self.assertEqual([(c.repo, c.name) for c in out.picks], [("b/two", "x")])
+
+    def test_max_picks_one_takes_only_the_first_repos_first_candidate(self):
+        cfg = config("a/one", "b/two", max_picks=1)
+        out = self.pick(cfg, self.snap("a/one", self.skills("a", 2)), self.snap("b/two", self.skills("b", 2)))
+        self.assertEqual([(c.repo, c.name) for c in out.picks], [("a/one", "a-0")])
+
+    def test_updates_are_unaffected_by_the_rotation_and_do_not_count_as_picks(self):
+        self.lock("project", **{"moved-a": self.entry("moved-a", source="github.com/a/one"),
+                                "moved-b": self.entry("moved-b", source="github.com/b/two")})
+        cfg = config("a/one", "b/two", max_picks=3)
+        out = self.pick(cfg, self.snap("a/one", self.skills("a", 2)), self.snap("b/two", self.skills("b", 2)))
+        self.assertEqual([(c.repo, c.name) for c in out.updates], [("a/one", "moved-a"), ("b/two", "moved-b")])
+        self.assertEqual([(c.repo, c.name) for c in out.picks], [("a/one", "a-0"), ("b/two", "b-0"), ("a/one", "a-1")])
 
     def test_picks_skip_installed_seen_and_duplicate_names_and_respect_max_picks(self):
         self.lock("project", old={"name": "old", "skill_name": "Fancy", "source": "github.com/x/y", "sha": SHA,
@@ -367,7 +449,8 @@ class InstalledAndSelectTest(TempDirTest):
             self.snap("b/two", [("keep-1", "other/keep-1"), ("keep-3", "skills/keep-3"), ("keep-4", "skills/keep-4")]),
             seen={("a/one", "seen-one"): SHA},
         )
-        self.assertEqual([(c.repo, c.name) for c in out.picks], [("a/one", "keep-1"), ("a/one", "keep-2"), ("b/two", "keep-3")])
+        # G4g G1 rotation: a/one keep-1; b/two's keep-1 is taken, so b/two gives keep-3 in the same round; then a/one keep-2.
+        self.assertEqual([(c.repo, c.name) for c in out.picks], [("a/one", "keep-1"), ("b/two", "keep-3"), ("a/one", "keep-2")])
 
     def test_seen_matches_the_repo_case_insensitively(self):
         out = self.pick(config("Owner/Repo"), self.snap("Owner/Repo", [("x", "skills/x"), ("y", "skills/y")]),
