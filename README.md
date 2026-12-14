@@ -219,6 +219,10 @@ skill-gate stops accidents and naive attacks. It is not a security boundary.
 - **Repositories over 50 MB cannot be checked.** `check` downloads the whole repository archive, and the limit is
   `max_download_bytes` (50 MB) in the policy. A larger archive stops the download and `check` exits 30 with no verdict
   (seen in G5c on `heygen-com/hyperframes`). Nothing is installed.
+- **Python's bytecode cache in the runtime is not checked.** Running skill-gate writes `__pycache__/` next to its
+  modules in `~/.local/share/skill-gate/`. The install manifest covers the `.py` files only, so
+  `SKILL_GATE_UPDATE=check` would not notice a planted `.pyc`. With enforcement on, the hook denies an agent's writes
+  to that folder.
 - **Linux, macOS and WSL only.** Python 3.12 is required. skill-gate itself uses only the standard library.
 
 ## Calibration

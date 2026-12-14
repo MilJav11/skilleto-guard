@@ -223,6 +223,9 @@ skill-gate zastaví nehody a naivné útoky. Nie je to bezpečnostná hranica.
 - **Repozitáre nad 50 MB sa nedajú skontrolovať.** `check` sťahuje archív celého repozitára a limit je
   `max_download_bytes` (50 MB) v politike. Väčší archív zastaví sťahovanie a `check` skončí s kódom 30 bez verdiktu
   (videné v G5c na `heygen-com/hyperframes`). Nič sa nenainštaluje.
+- **Bytecode cache Pythonu v runtime sa nekontroluje.** Beh skill-gate zapisuje `__pycache__/` vedľa svojich modulov
+  v `~/.local/share/skill-gate/`. Manifest inštalácie pokrýva iba súbory `.py`, takže `SKILL_GATE_UPDATE=check` by
+  podstrčený `.pyc` nezbadal. So zapnutým vynucovaním hook agentovi zápisy do toho priečinka zakáže.
 - **Len Linux, macOS a WSL.** Vyžaduje sa Python 3.12. Samotný skill-gate používa iba štandardnú knižnicu.
 
 ## Kalibrácia
