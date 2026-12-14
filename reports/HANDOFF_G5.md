@@ -988,3 +988,49 @@ Notes for the owner, not part of the issue:
 - A pull request follows only after the maintainer agrees on the approach (CONTRIBUTING: "Open an issue before larger
   work").
 - Security reports would go through his `SECURITY.md`, not an issue. This proposal is not a security report.
+
+## Final steps for the owner
+
+Nothing here has run. Each step starts only after the owner's go, in this order. `<R>` is the tip of
+`agent/20261212-093927` at that moment, and `<P>` is the pin commit; Claude reports both full SHAs.
+
+0. **Pin commit P (Claude).** The commit changes only `install.sh` (`tag="v0.1.0"`, `commit="<R>"`). Claude shows its
+   diff and a full suite run on its index, then commits after the owner's OK.
+1. **R1** merge: push `<P>` to `main` (fast-forward only), repo still private.
+2. **R2** tag `v0.1.0` on `<P>` and push the tag.
+3. **R3** make the repo public.
+4. **R4** build `install.sh` and `SHA256SUMS` from the tag.
+5. **R5** create the release with both files. Use this notes text (owner answer 8) instead of the one in the R5 block
+   above:
+
+   ```sh
+   cd ~/sg-release-v0.1.0 && gh release create v0.1.0 install.sh SHA256SUMS --repo MilJav11/skilleto-guard --title "skill-gate v0.1.0" --notes "First release of skilleto-guard, a fork of sgtkingo/Skilleto. Its versions are its own: Skilleto has its own version line (v0.7.0 today). Download install.sh and SHA256SUMS, check the checksum, read the script, then run it. See the README (Install, Limits)."
+   ```
+
+6. **R6** download test on a clean temporary HOME. It ends with `SAME` and the radar list in the config folder.
+7. **R7** the shortened live test below.
+8. **Post the issue** to sgtkingo/Skilleto only after R7 passes, so the linked repository is public and its release
+   works.
+   - Use the web form "Feature or host request" (Issues, New issue).
+   - Paste the draft from "Draft issue for sgtkingo/Skilleto": the title, Problem, Proposal and the Contribution box.
+   - Before posting, remove "(placeholder, still private)" from the link.
+
+If any step fails, stop there and report it. Do not tag again and do not move `main` back.
+
+### Shortened live test (at most 30 minutes)
+
+The commands are the blocks in `docs/G5c-live-test.md`, with `SGH="$SGT/home"` from R6. The expected results are the
+ones in its table.
+
+| Step | Kept because | Time |
+|---|---|---|
+| set `SGH` and `SGP`, then L1 `enable claude-code` | setup for the rest | 1 min |
+| L2 `check` of `react-best-practices` at the pinned commit, then read every finding | the real override needs a real BLOCK | 5 min |
+| L3 `install ... --override "<reason>"` | **real `--override` of a BLOCK skill**; check the lock entry (`verdict: BLOCK`, `override`) | 3 min |
+| L4 write `live-note`, `adopt`, `uninstall` | **uninstall of an adopted skill**; the folder must be in the backups, not deleted | 3 min |
+| L5 `try` of `grill-me` | **try**; then `rm -rf` the printed folder | 3 min |
+| L6 `radar` with no flags | **radar** from the installed default list; digest and `seen.json` in `$SGH/.config/skill-gate/radar/` | 10 min |
+| clean-up (`rm -rf` of the `try` folder, then `"$SGP" "$SGH"`) | | 1 min |
+
+Dropped for time: L7 `audit`. It is covered by the test suite. Any result that differs from the table is reported, not
+tuned away. Record the results in a "Live test G5c" section of this file.
