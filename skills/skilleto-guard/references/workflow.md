@@ -41,7 +41,7 @@ skill-gate audit
 
 `check` writes nothing to skill folders. JSON on stdout, summary on stderr. Fields you need: `verdict`, `sha`, `token`, `reasons`, `groups` (findings grouped by category, worst first), `urls`, `quarantine`.
 
-Exit codes of `check`: 0 `PASS`, 10 `REVIEW`, 20 `BLOCK`, 30 the gate itself failed (network, scanner missing, bad source). Code 30 is not a verdict: tell the owner what failed; do not retry through another route.
+Exit codes of `check`: 0 `PASS`, 10 `REVIEW`, 20 `BLOCK`, 30 the gate itself failed (network, bad source); scanner problems are `BLOCK`. Code 30 is not a verdict: tell the owner what failed; do not retry through another route.
 
 If the repo holds several folders with that skill name, `check` exits 30 and lists the candidate paths. Pick the one that fits, run `check` again with `--path <folder>` (the repo-relative folder from that list), and give `install` the same `--path`.
 

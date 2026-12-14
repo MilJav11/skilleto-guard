@@ -202,6 +202,9 @@ A rename is done only after the owner picks a name, as the first G5c step and be
 Claude prepares and checks. The owner does every outward step: making the repo public, merging to `main`, pushing, the tag,
 and the release asset.
 
+**Publishing waits for the owner's go (owner, 2026-12-14).** Making the repo public, the tag and the release happen only
+after the owner says go. Everything before that (steps 1 to 2 and the added items 1c and 1d below) can proceed without waiting.
+
 1. **Rename** (only if the owner picked a new name in B4): one task, with tests, before anything else.
 1b. **`EVAL_FETCHED` linear matcher (owner, 2026-12-14), before the tag.** Same method as G5a A2:
    - `EVAL_FETCHED` in `rules.py` is quadratic. Its second pattern, `\b(exec|eval)\s*\(.*\b(urlopen|requests\.get)\s*\(`,
@@ -214,6 +217,24 @@ and the release asset.
    - Mutation check on a copy outside the repo, then the offline calibration compare against g5a. Expected: no change.
    - Before the fix, run one timing probe over every compiled pattern in `rules.py` and `structure.py` (a long line of the
      pattern's own prefix), and list any other slow one for the owner.
+1c. **Default radar list (owner, 2026-12-14).** Today `install.sh` ships no `radar/sources.json`, so `skill-gate radar` from the
+   installed runtime exits 30 unless `--sources` is given (G5b finding 1).
+   - `install.sh` installs a default `sources.json` to a user-editable location (proposal: `~/.config/skill-gate/radar/`,
+     owner to confirm), and never overwrites an existing, possibly edited file (same rule as the runtime files).
+   - `skill-gate radar` with no flags finds it: defaults for `--sources`, `--seen` and `--out-dir` point there (digests and
+     `seen.json` too, so the runtime folder stays code-only). `--sources` still overrides.
+   - Tests first: install into a temporary HOME from the local checkout (the CLAUDE.md `install.sh` exception), run `radar`
+     under `unshare -rn` with no flags and expect it to get past config validation (exit 30 for the network, not for a
+     missing file); a second install keeps an edited file; update both READMEs (the radar section).
+   - Who writes it: `skill_gate/cli.py` is on the executor allowlist (Claude writes the spec and tests, Mistral implements);
+     `install.sh` is outside it, so Claude writes that part.
+1d. **Independent validation (owner, 2026-12-14).** Check 5 popular skills that were **not** in the calibration set (the 14
+   checks of G4h; repos anthropics/skills, obra/superpowers, JuliusBrussee/caveman, vercel-labs, mattpocock/skills).
+   - Claude picks them and lists each as `owner/repo@<full sha> --skill <name> [--path ...]` before running, for the owner to
+     see. Network only for the fetch, with the owner's OK; scans run offline (`unshare -rn`) as in the calibration.
+   - Record the verdicts and findings in a new report (for example `reports/G5c-validation.md`) **without changing any rule,
+     policy or scanner map**. A surprising verdict is reported, not tuned away.
+   - Add one honest sentence with the result to the Calibration section of both READMEs (EN and SK, same meaning).
 2. **Pre-release check (Claude):**
    - Full suite. Real-scanner tests under `unshare -rn`. Offline calibration compare against g5a
      (`~/tools/skill-gate-calibration/2026-12-14-g5a/out`, identical to g4h).
@@ -423,3 +444,99 @@ Not changed on purpose: `docs/G0-upstream-map.md` still says the README is rewri
 historical G0 map; G5b may add a one-line note when it writes the READMEs.
 
 Next: G5b (READMEs, LICENSE line, name proposals). Tests at the close: 814 OK, 3 skipped.
+
+## Status after G5b (2026-12-14, approved and committed)
+
+Branch `agent/20261212-093927`, base `92c2478`. Tests: **814 OK, 3 skipped** (unchanged, documentation only). Mistral runs: **0**
+(documentation only). No commits.
+
+**Files.** `README.md` (English, 239 lines), `README.sk.md` (Slovak, 244 lines; same headings, same 20 code fences, the shell
+commands are identical except two placeholders), `LICENSE` (one line added), `docs/G0-upstream-map.md` (one note about the
+README language), this section. Both READMEs are proposals until the owner approves them.
+
+**LICENSE (B3).** Line 3 `Copyright (c) 2026 sgtkingo` and the MIT text are unchanged. Added below it:
+`Copyright (c) 2026 MilJav11 (skilleto-guard fork)`. The exact wording is the owner's to confirm.
+
+**What was run (checked, not assumed).** In a temporary HOME under `/tmp/claude-1000/...`:
+- `install.sh` with `SKILL_GATE_SOURCE=<checkout>`: installs the runtime, links `skill-gate` (also: without a pinned release the
+  script refuses to download, as designed).
+- `skill-gate enable claude-code --project <dir>` and `--dry-run`, `list`, `audit`: work as the README says.
+- `skill-gate adopt` of `skills/skilleto-guard` with the real SkillSpector v2.13.9 (`unshare -rn`): REVIEW, two MEDIUM findings
+  (`EA2` at SKILL.md:15, `RP1` at SKILL.md:16), exit 20 (refused until `--token ... --accept-review`).
+- The same `adopt` with no `skillspector` on PATH: BLOCK, `scanner.unpinned` CRITICAL, not overridable.
+- `skill-gate radar --sources ... --seen ... --out-dir ...` under `unshare -rn`: validates the config, tries the network, writes
+  the digest, exit 30 ("no repository could be read"), as designed.
+- Every flag used in the README exists in `--help` of that command.
+
+**Findings while writing (for the owner).**
+1. **The installed runtime has no radar list.** `install.sh` copies `bin`, `policy`, `LICENSE` and `skill_gate/*.py` only, so
+   `skill-gate radar` without `--sources` exits 30 ("cannot read .../radar/sources.json"). The README tells the user to copy
+   `radar/sources.json` from a clone and pass `--sources`, `--seen` and `--out-dir`. A later fix could ship a default list or
+   default paths under `~/.config`; not done (code is outside G5b).
+2. **`skills/skilleto-guard/references/workflow.md` line 44 says exit code 30 covers "scanner missing".** The code does not: a
+   missing or wrong scanner gives BLOCK (`scanner.unpinned` CRITICAL) with exit 20 (`check` returns 0, 10 or 20 per the
+   `cli.py` docstring; 30 is for fetch, network and source failures). The README says it the way the code does. Proposal:
+   change "scanner missing" to "scanner problems are BLOCK" in workflow.md (a judgment-layer text, so the owner's OK).
+   `docs/G4-prep.md` already says BLOCK.
+3. The README step "copy the skill, then `adopt`" is the path tested in G4e. A shorter path, `skill-gate check
+   MilJav11/skilleto-guard --skill skilleto-guard` then `install`, should resolve (only one `SKILL.md` in the repo) but needs
+   a public repo to be tried; not used in the README.
+
+**Not verified.**
+- The release flow (`install.sh` + `SHA256SUMS` from a release, `sha256sum -c`, the tag `v0.1.0` in the clone command):
+  `install.sh` still has `tag="unreleased"` and an empty commit, and no release exists. G5c.
+- Anything that needs the network: `check`, `install`, `try` and online `radar` (G4e and G4 calibration ran them earlier; not
+  re-run in G5b).
+- The OSV URL `https://osv.dev/vulnerability/MAL-2026-6561` (not fetched); the upstream vision URL (`docs/PROJECT.md` exists
+  in the local `upstream/main` ref, the URL was not fetched).
+- macOS (never tested). `shasum -a 256 -c` is the standard macOS form, not run here.
+- `uv sync --frozen --no-dev --python 3.12` and the `ln -s` command are copied from `docs/G4-prep.md`, where the owner ran them;
+  not re-run.
+- `README` claims about the other hosts rest on `docs/G2-host-capabilities.md` (docs read on 2026-12-14, versions not stated).
+- Calibration numbers come from the G4h table in `reports/HANDOFF_G4.md` (3 PASS, 5 REVIEW, 5 overridable BLOCK, 1 ambiguous). The
+  rules were tuned on these same skills, so it is not a held-out test; the README says so.
+
+**B4: name options.** Read-only lookups on 2026-12-14, 6 in all (GitHub repository search API, `in:name`, and the PyPI JSON
+endpoint, once per name). Nothing renamed.
+
+| Name | GitHub (name search) | PyPI | Reason | Against |
+|---|---|---|---|---|
+| `skilleto-guard` (now) | 0 repositories (this repo is private, so it cannot show up) | not found | zero rename work; the name shows where the idea comes from | "Skilleto" is the upstream author's name; may look endorsed by upstream or be confused with it |
+| `skill-gate` | 360 token matches, none of the first 8 is named exactly `skill-gate`; `daixudk96-max/agent-skill-gate` (943 stars, a "step gate" for agents) and `cullendotdev/pi-skill-gate` are the same concept | not found | the CLI, runtime folder (`~/.local/share/skill-gate`), lock file and hooks already use it; short | crowded namespace; "not among the first 8" is not proof that no repo has that exact name |
+| `skill-warden` | `W3OSC/skill-warden` (5 stars, "Security scanner for AI skills"), plus an action | **taken**: `skill-warden` 1.0.1, same domain | none left | collides on both. Ruled out; I used the 6th lookup on it, so no replacement was checked |
+
+Recommendation: keep `skilleto-guard` as the repository name for v0.1 and keep `skill-gate` as the command (like `ripgrep` and
+`rg`). If the owner wants a name that does not carry "Skilleto", `skill-gate` is the only checked candidate; a third, unchecked
+candidate would need more lookups (the owner's OK).
+
+What a rename touches (counted with `git grep` on 2026-12-14; the command and runtime names `skill-gate` stay):
+- `install.sh` line 27 `repo="MilJav11/skilleto-guard"` and the error text at line 114;
+- the `origin` remote, and the README clone and release URLs (both READMEs, the tag in the clone command);
+- `skills/skilleto-guard/` (folder) and `name: skilleto-guard`, the heading `# Skilleto Guard`, and the trigger "Use Skilleto"
+  in the SKILL.md `description` (the trigger can stay as upstream's words);
+- tests: `tests/test_repo_layout.py` (the exact folder name), `tests/test_skill_text.py` (paths);
+- `tool/executor.sh` line 39 (`skilleto-guard-executor` log folder), `CLAUDE.md` (3 mentions);
+- DESIGN: title, section 3 layout, section 11 "Name" row;
+- `docs/` has 35 mentions and `reports/` 9: `reports/` is history and stays unchanged; `docs/` only where it names the live
+  path, folder or repo.
+No code under `skill_gate/` or `bin/` mentions the name.
+
+**Waiting for the owner's OK.**
+1. Both READMEs, the LICENSE line and the G0 map note (one commit; `README.sk.md` is new and staged by name).
+2. The workflow.md wording in finding 2 (not edited).
+3. The name decision (B4), made before G5c step 1.
+4. DESIGN and CLAUDE.md: no change proposed in G5b.
+
+## G5b owner answers (2026-12-14) and close of G5b
+
+G5b approved and committed as proposed (both READMEs, the LICENSE fork line exactly as written, the G0 map note, this handoff).
+The owner reads both READMEs again before publishing.
+1. READMEs, LICENSE line, G0 note: yes.
+2. `workflow.md` line 44: now "30 the gate itself failed (network, bad source); scanner problems are `BLOCK`." (included in the commit).
+3. Name: keep `skilleto-guard` for now. The owner is asking the upstream author whether they mind the name; a rename may follow
+   before publishing (G5c step 1, the rename list in the B4 section above).
+4. No DESIGN or CLAUDE.md change.
+5. G5c plan extended: items 1c (default radar list) and 1d (independent validation on 5 skills outside the calibration set),
+   and the rule that publishing waits for the owner's go. All three are in the G5c section above.
+
+Next: G5c. Tests at the close: 814 OK, 3 skipped.

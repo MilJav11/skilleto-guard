@@ -4,6 +4,7 @@ Upstream: `sgtkingo/Skilleto` v0.4.0, HEAD `ca452de`. 1,109 tracked files: 1,069
 Read against `docs/DESIGN.md` v0.1. Nothing from upstream was executed. This file is a proposal; the owner decides.
 G5a (2026-12-14): every row marked **Drop** and the replaced upstream skill, fixtures and scenarios were removed from the tree (`git rm`);
 they stay in git history and in the upstream repository. Rows say "Removed in G5a".
+G5b (2026-12-14): the README row below says "Slovak" as decided at G0; since 2026-12-14 the owner wants `README.md` in English and `README.sk.md` in Slovak, same content (DESIGN section 3). Both were rewritten in G5b.
 
 ## What upstream is
 

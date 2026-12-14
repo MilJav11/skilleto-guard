@@ -1,189 +1,239 @@
-<div align="center">
+# skilleto-guard
 
-# Skilleto
+**One safe path for getting new skills into an AI coding agent.** The `skill-gate` command downloads a skill into
+quarantine, scans it, applies a fixed policy and installs it only after you approve; hooks (Claude Code) stop the agent
+from taking any other route. Judgment stays in a short `SKILL.md`; enforcement lives in code and tests.
 
-### The right skills, right when you need them.
+> **Credit.** This is a hard fork of [**Skilleto**](https://github.com/sgtkingo/Skilleto) by **sgtkingo** (MIT, v0.4.0).
+> The idea is theirs: an agent should first ask *"do I need another skill at all?"*, and install only what adds real
+> value. Read their [project vision](https://github.com/sgtkingo/Skilleto/blob/main/docs/PROJECT.md). This fork keeps that
+> idea and adds a deterministic gate, host enforcement, a radar and tests. It replaces upstream's installer and PoC skill.
+> Slovak version: [README.sk.md](README.sk.md).
 
-**An autonomous skill orchestrator for AI agents.**
+Status: **v0.1, early.** Read [Limits](#limits) before you rely on it.
 
-Skilleto helps agents recognize when they need new capabilities, discover relevant skills, assess their safety, and acquire them when justified — without turning every task into a manual search-and-install workflow.
+## Quick start
 
-**Install it for all your projects:***
+Needs `python3.12` (3.12 or newer), `git`, [`uv`](https://docs.astral.sh/uv/) (for the scanner), `curl` or `wget`, `tar`,
+`sha256sum` or `shasum`, and Linux, macOS or WSL. There is no native Windows version. It was developed and tested on WSL2; macOS is untested.
 
-Claude Code:
+**1. Install skill-gate.** Download `install.sh` and `SHA256SUMS` from the
+[latest release](https://github.com/MilJav11/skilleto-guard/releases), check the checksum, **read the script**, then run it:
+
 ```sh
-npx skills add sgtkingo/Skilleto --skill skilleto -g -a claude-code
+sha256sum -c SHA256SUMS    # macOS: shasum -a 256 -c SHA256SUMS
+less install.sh
+sh install.sh
 ```
-Codex:
+
+Do not pipe it from `curl` into `sh`: the gate itself flags that pattern. The script installs the runtime into
+`~/.local/share/skill-gate/` and links `~/.local/bin/skill-gate`. It never replaces a locally changed install on its own.
+
+| Variable | Effect |
+|---|---|
+| `SKILL_GATE_UPDATE=1` | update an existing install; `check` only reports |
+| `SKILL_GATE_FORCE=1` | replace a changed install, after a backup |
+| `SKILL_GATE_COMMIT=<40-char sha>` | install this commit instead of the one pinned in the script |
+| `SKILL_GATE_SOURCE=<dir>` | install from a local checkout, no download |
+
+**2. Install the scanner, SkillSpector, from git at the pinned commit.** skill-gate calls
+[NVIDIA SkillSpector](https://github.com/NVIDIA/SkillSpector) (Apache-2.0) as an external tool and refuses any other
+version. Without it every `check` ends in BLOCK.
+
+> **Never install SkillSpector from PyPI** (`pip install skillspector`, `uv tool install skillspector`, ...). The PyPI
+> package is an unofficial copy with confirmed malicious code ([OSV MAL-2026-6561](https://osv.dev/vulnerability/MAL-2026-6561)).
+
+Clone outside any project, and do not start an agent session inside the clone:
+
 ```sh
-npx skills add sgtkingo/Skilleto --skill skilleto -g -a codex
+git clone --no-checkout https://github.com/NVIDIA/SkillSpector.git ~/tools/skillspector
+git -C ~/tools/skillspector checkout --detach 9af01233e8f77a83c230829787e243e56d5c24e7
+git -C ~/tools/skillspector describe --tags --exact-match
 ```
 
-[Install](#install-the-poc) · [Vision](#the-idea) · [How to use it](#how-to-use-it) · [How it works](#how-it-works) · [Roadmap](#roadmap) · [skills.sh](https://www.skills.sh/sgtkingo/skilleto/skilleto)
+The last command must print `v2.13.9`. Read its `pyproject.toml` and `Makefile`, then:
 
-</div>
-
-*See [Install](#install-the-poc) for "*Project-only*" install option and support for other agents .
-
----
-
-> **Fork note (G5a, 2026-12-14):** most of this README is still upstream Skilleto text and is rewritten in G5b.
-> Upstream files it linked to (the `skills/skilleto/` PoC, `docs/PROJECT.md`, `docs/README.md`, `docs/DEPLOY.md`,
-> `tests/results.md`, `install.ps1`) were removed from this fork; they remain in the upstream repository
-> [sgtkingo/Skilleto](https://github.com/sgtkingo/Skilleto), which G5b credits.
-
-## The idea
-
-AI agents can reason, write code, and use tools. But specialized tasks often benefit from reusable **Agent Skills** — and finding, evaluating, and installing those skills is still largely a manual process.
-
-**Skilleto moves skill management into the agent's workflow.** Instead of asking users to browse catalogs, an agent can recognize a capability gap while planning, inspecting code, or executing a task, then use Skilleto to find a suitable solution.
-
-The most important question is not *“Which skill should I install?”* but **“Do I need another skill at all?”**
-
-If the agent already has everything it needs, **NO_INSTALL** is the right answer.
-
-## How to use it
-
-After [installing](#install-the-poc), start a new agent session. Give the agent
-your task, then add:
-
-```text
-Use Skilleto.
+```sh
+cd ~/tools/skillspector && uv sync --frozen --no-dev --python 3.12
+ln -s ~/tools/skillspector/.venv/bin/skillspector ~/.local/bin/skillspector
+skillspector --version
 ```
 
-You can also invoke it directly with `/skilleto` in Claude Code or
-`$skilleto` in Codex. Skilleto works on the task you gave; with no task, it
-asks only for your goal.
+**3. Enable enforcement in a project** (Claude Code). This merges hooks and permission rules into
+`<project>/.claude/settings.json` and keeps a backup. `--dry-run` only prints them.
 
-- **Quick search, the default:** the agent first does the work it can do with
-  what it has, then runs a short skill search if a real gap remains.
-- **Full search:** for an established project with a recurring gap, or when
-  you ask for it (*Use Skilleto, full search.*), it searches before it works.
-- **Your approval:** the agent asks before it first runs the Skills CLI and
-  again before it installs any skill. Without approval, it only recommends.
+```sh
+skill-gate enable claude-code --project ~/my-project
+```
 
-Each run ends with a short report: the gap it found, the decision
-(`NO_INSTALL`, `REUSE_EXISTING`, `RECOMMEND`, `INSTALL_APPROVED` or `BLOCK`)
-and what was searched. Claude Code picks up a newly installed skill in the running
-session (run `/reload-skills` if it does not appear); other hosts may need a new session.
+The hook command is the absolute path of the runtime that ran `enable`, so run it on each machine. Claude Code runs
+hooks only after you accept the workspace trust dialog.
+
+**4. First check.** `check` writes nothing into skill folders. Any public GitHub skill works; this one is an example:
+
+```sh
+skill-gate check mattpocock/skills --skill grill-me
+```
+
+It prints the verdict, the findings grouped by behaviour and a token. Exit code: 0 PASS, 10 REVIEW, 20 BLOCK, 30 the
+gate could not finish (network, bad source). A missing or wrong scanner is a BLOCK, never a pass. If you like the result, install it from the project folder:
+
+```sh
+skill-gate install mattpocock/skills --skill grill-me --scope project --token sg1-<token from check>
+```
+
+**5. Optional: the judgment text.** `skills/skilleto-guard/` is the short skill that tells the agent *when* to look for a
+skill and to use only this path. The CLI and the hooks work without it. Copy it yourself (the hook denies the agent
+copying into skill folders), then register it, which is REVIEW on its own text (two MEDIUM scanner notes: read them):
+
+```sh
+git clone --branch v0.1.0 --depth 1 https://github.com/MilJav11/skilleto-guard.git ~/tools/skilleto-guard
+mkdir -p ~/my-project/.claude/skills && cp -r ~/tools/skilleto-guard/skills/skilleto-guard ~/my-project/.claude/skills/
+skill-gate adopt ~/my-project/.claude/skills/skilleto-guard --project ~/my-project
+```
+
+Run the `adopt` command that this prints, with `--token ... --accept-review`. Then say *"Use Skilleto"* to the agent.
 
 ## How it works
 
-**Understand the task** → **Check existing capabilities** → **Discover candidates** → **Match semantically** → **Assess trust & security** → **Provision safely** → **Continue the task**
+```
+check  ->  PASS / REVIEW / BLOCK  ->  your approval  ->  install
+```
 
-Skilleto is designed around four principles:
+1. **Pin.** Only GitHub sources. A branch or tag is resolved to a full commit SHA.
+2. **Quarantine.** The skill is downloaded to `~/.cache/skill-gate/quarantine/`, outside every skill folder, so no agent
+   loads it. Archives are extracted with a strict filter.
+3. **Checks.** Structure (file limits, no symlink escape, no binaries except passive fonts and images), skill-gate's own
+   rules (`curl | sh`, secret paths, hooks in the frontmatter, text aimed at the reviewer such as "verified safe"), then
+   SkillSpector in static mode (`--no-llm`: no LLM call, no API key).
+4. **Token.** It is bound to the SHA and the tree hash. `install` fetches again and refuses if anything changed.
+5. **Install.** Copy into `.claude/skills/`, write `skill-gate.lock.json` and `skills-ledger.md`. Backups go to
+   `~/.cache/skill-gate/backups/`.
 
-- **Agent-first:** Activate explicitly ("Use Skilleto") or automatically when the host agent detects a capability gap, where supported.
-- **Minimal by design:** Prefer existing capabilities and install only what adds meaningful value.
-- **Security-aware:** Inspect provenance, content, permissions, and risks before any installation. Approval remains subject to the host's security policy.
-- **Ecosystem-friendly:** Build on existing skill registries rather than creating another marketplace.
+| Verdict | Meaning | Next step |
+|---|---|---|
+| **PASS** | no findings above LOW. It means "no known red flags", **never "safe"**. | `install` |
+| **REVIEW** | findings you must read (network scripts, frontmatter hooks, MEDIUM or HIGH notes). | `install ... --accept-review` after you read them |
+| **BLOCK** | a CRITICAL finding, a HIGH one in a dangerous category, an unpinned source, or a scanner error. | no install; see the override below |
 
-## Roadmap
+The gate fails closed: a scanner error, a partial scan outside a short allow-list, or an unknown scanner rule at HIGH is
+a BLOCK, never a PASS.
 
-| Stage | Goal | Approach |
-| --- | --- | --- |
-| **PoC** | Validate autonomous skill discovery and decision-making | A standalone **metaskill** powered by the host agent; no MCP server |
-| **MVP** | Make orchestration more reliable and portable | A **local MCP server** with a lightweight bootstrap skill, semantic matching, security checks, and controlled provisioning |
-| **Future** | Learn and compose capabilities | Feedback-driven evaluation, skill composition, and multiple registries |
+### Owner override
 
-The initial discovery ecosystem is [skills.sh](https://skills.sh), leveraging its [find-skills](https://www.skills.sh/vercel-labs/skills/find-skills) workflow. Initial target agents include **Codex** and **Claude Code**.
-
-The pure-skill PoC is implemented upstream in `skills/skilleto/`.
-
-## Install the PoC
-
-Skilleto is meant to be installed once for your user, so that every project
-can use it. The [Skills CLI](https://github.com/vercel-labs/skills) needs
-Node.js and is third-party npm code:
+Static scanning is noisy on legitimate skills, so you can accept a BLOCK knowingly. Only you can: the agent is told never
+to suggest it, and with Claude Code enforcement on, a command with `--override` always triggers a permission prompt that says so.
 
 ```sh
-npx skills add sgtkingo/Skilleto --skill skilleto -g -a claude-code
+skill-gate install owner/repo --skill name --scope project --token sg1-<token> --override "why you accept this"
 ```
 
-For other agents, replace `claude-code` or repeat `-a`:
+- **Can be overridden:** SkillSpector issues up to HIGH, `scanner.obfuscated_text`, and two own findings:
+  `rule.reviewer_prose` (visible text aimed at the reviewer) and `rule.secret_paths` (HIGH).
+- **Can never be overridden:** any CRITICAL finding, every other own `structure.*`, `source.*` and `rule.*` finding
+  (exfiltration, steering phrases in the root `SKILL.md` or in HTML comments, symlink escape, binaries, an unpinned source), and
+  scanner errors or partial scans.
+- `check` prints the command only when an override is possible, and first says how many blocking and other findings you
+  have to read. The reason (10-300 plain characters) is recorded in the ledger and the lock. An override is per install:
+  new content needs a new check and a new override.
 
-| Agent | `-a` |
-| --- | --- |
-| Claude Code | `claude-code` |
-| Codex | `codex` |
-| Gemini CLI | `gemini-cli` |
-| Grok Build | `grok` |
+## Commands
+
+| Command | Effect |
+|---|---|
+| `check <owner/repo[@ref]> --skill <name> [--path <folder>]` | fetch, scan, verdict, token. `--path` picks one folder when a repo has several skills of that name. |
+| `install ... --scope project\|user --token <t> [--accept-review] [--override "<reason>"]` | the only way into skill folders |
+| `adopt <path> [--project <dir>]` | register a skill folder that is already in `.claude/skills`, checked like `install` |
+| `uninstall <name> --scope project\|user` | remove, or restore the backup; an adopted skill is moved to the backups, never deleted |
+| `list`, `audit` | `audit` compares folders with the lock: untracked skills, changed files, missing entries; exit 1 on any problem |
+| `try`, `radar` | see below |
+| `enable claude-code --project <dir>` | hooks and permission rules |
+
+With enforcement on, Claude Code asks you before every `install`, `adopt`, `uninstall`, `enable` and `try`, in every
+permission mode. Direct writes into skill folders, `npx skills add` and `claude plugin install` are denied. A start-up
+hook runs `audit` and shows what got past.
+
+## Radar
+
+A manual digest of new or updated skills in repos you list. **It never installs anything.** The installed runtime has no
+list yet, so copy the example `radar/sources.json` from a clone of this repo (`repos` of `owner/repo`, `max_picks`,
+`budget`) and point the command at it. Run it from a project folder (or add `--project`): it skips skills you already have.
 
 ```sh
-# All four at once
-npx skills add sgtkingo/Skilleto --skill skilleto -g -a claude-code -a codex -a gemini-cli -a grok
+mkdir -p ~/radar && cp ~/tools/skilleto-guard/radar/sources.json ~/radar/
+skill-gate radar --sources ~/radar/sources.json --seen ~/radar/seen.json --out-dir ~/radar
 ```
 
-The CLI keeps one copy in `~/.agents/skills/skilleto/`, which Codex and Gemini
-CLI read directly, and links it into `~/.claude/skills/` and `~/.grok/skills/`.
-`npx skills check` shows whether a newer version exists; `npx skills update -g`
-installs it.
+It reads the GitHub REST API without a token (60 requests an hour; the budget in `sources.json` caps the calls, and it
+stops on the first 403 or 429). Updates and new picks are checked, up to `max_checks`, and `radar-YYYY-MM-DD.md` has one card per skill: verdict, top
+findings, the author's own description marked "not verified", and the exact `check`, `try` and `install` commands. Text
+from a repo only appears inside code spans.
 
-**Alternative: only the current project.** Run the same command without `-g`
-from the project root. The skill goes into the agent's project folder
-(`.claude/skills/`, `.agents/skills/` for Codex and Gemini CLI, `.grok/skills/`),
-and `skills-lock.json` records the exact commit, so it can be committed and
-pinned with the project.
+## Try
 
-```sh
-npx skills add sgtkingo/Skilleto --skill skilleto -a claude-code
-```
+`skill-gate try owner/repo --skill name` checks a skill and installs a PASS (or a REVIEW with `--accept-review`, never a
+BLOCK) into a new throwaway project, `/tmp/skill-try-<random>/`, with its own lock and ledger and the same enforcement
+settings. It prints `cd <dir>`, `claude` and `rm -rf <dir>`, so you can test a skill without touching your real
+folders. It is not a sandbox: the trial session runs with your permissions.
 
-**Without Node.js**, the installers [`install.sh`](install.sh) and
-`install.ps1` (upstream only) cover Claude Code and Codex
-(`SKILLETO_HOST=codex` or `both`) and also install for all projects:
+## Supported hosts
 
-```sh
-# macOS, Linux, WSL, Git Bash
-curl -fsSL https://raw.githubusercontent.com/sgtkingo/Skilleto/main/install.sh | sh
-```
+| Host | Skill text | Enforcement |
+|---|---|---|
+| **Claude Code** | yes | **yes**: hooks and permission rules, `skill-gate enable claude-code` |
+| Codex CLI | yes | none yet |
+| Gemini CLI | yes | none yet |
+| OpenCode | yes | none yet |
 
-```powershell
-# Windows PowerShell
-irm https://raw.githubusercontent.com/sgtkingo/Skilleto/main/install.ps1 | iex
-```
+The CLI is tool-agnostic and `check`, `list` and `audit` work from any shell, but in v0.1 `install` writes only into
+`.claude/skills`. Codex and Gemini CLI read `.agents/skills` instead; OpenCode reads both. We checked the other tools'
+documentation on 2026-12-14: none documents a working hook-level "ask", so an adapter there would have to rely on their
+own rule or permission engines. Details and sources: [docs/G2-host-capabilities.md](docs/G2-host-capabilities.md).
 
-For the current project only, add `SKILLETO_SCOPE=project`. Run them again
-with `SKILLETO_UPDATE=1` to update; they never overwrite a changed skill.
+## Limits
 
-Then start a new agent session, give it a task and say *Use Skilleto*.
+skill-gate stops accidents and naive attacks. It is not a security boundary.
 
-### Security audits
+- **Not a sandbox.** The hook reads command text. `python3 -c` with a computed path, `eval`, or `base64 ... | sh` can
+  still write into a skill folder. `audit` finds such a bypass afterwards. The real boundary is your OS account, your
+  review of diffs and the human prompt.
+- **Plugin skills are outside the gate.** A skill that arrives through a Claude Code plugin (`/plugin`, typed by you) is
+  invisible to hooks. `audit` can only list it as "plugin-managed, not gate-controlled".
+- **What skill-gate does not catch: credentials from the environment sent over the network.** Neither skill-gate's rules
+  nor SkillSpector in static mode follow where data flows. A script that reads a key from an environment variable and
+  sends it over the network may therefore get no finding. Example: the official `claude-api` skill (anthropics/skills)
+  contains `shared/latency-optimization/latency_probe.py`, which reads `ANTHROPIC_API_KEY` and calls the API, and it
+  gets no finding. The rule `rule.env_credential_network` (MEDIUM, REVIEW) is only a warning, not a detector. It catches
+  only a direct read of a variable whose name contains KEY, TOKEN, SECRET, PASSWORD or CREDENTIAL, and only in a script
+  that uses the network. A name stored in another variable is not caught. So always read the scripts of a REVIEW skill
+  yourself.
+- **The tree hash ignores file modes.** A `chmod` after `check` changes neither the hash nor the token.
+- **Host enforcement exists only for Claude Code**, and only after the workspace trust dialog.
+- **Static scan only.** No LLM pass and no second scanner in v0.1. SkillSpector's dependency check may look up osv.dev
+  and falls back to a built-in list offline.
+- **`install --override` prints its success line without the finding counts**; the counts appear on `check`.
+- **`.otf` fonts with TrueType outlines** (`00 01 00 00`) stay BLOCK, because the signature does not match the extension.
+- **Linux, macOS and WSL only.** Python 3.12 is required. skill-gate itself uses only the standard library.
 
-Skilleto is listed on [skills.sh](https://www.skills.sh/sgtkingo/skilleto/skilleto),
-which runs three security audits on it. Gen Agent Trust Hub and Socket pass.
-Snyk warns, and rates both of its findings at low risk (0.10). Both describe
-what Skilleto is built to do:
+## Calibration
 
-- **Third-party content:** to review a candidate skill, Skilleto reads that
-  skill's files. It treats them as untrusted data, never as instructions, and
-  blocks a skill that tries to override the agent's rules.
-- **Changes to agent folders:** Skilleto installs reviewed skills into the
-  agent's skill folders. It runs the Skills CLI only after you consent, and it
-  overwrites an existing skill only with your separate approval and a backup.
+The rules were tuned on 14 checks of well-known public skills (anthropics/skills, obra/superpowers, mattpocock/skills,
+vercel-labs, Caveman) at fixed commits, run offline. Result: 3 PASS, 5 REVIEW, 5 BLOCK that you can override after
+reading, and 1 not decidable without `--path` (two folders of that name). No trusted skill ends in a BLOCK that cannot be
+overridden. The fixture attacks of the test suite (prompt injection, hidden steering text, an exfiltration script,
+a symlink escape) stay BLOCK and cannot be overridden. This is a calibration on a small set, not a measured detection
+rate. A BLOCK on a famous skill means "read this first", not "this is malicious". The 14 results are in the table "Status after G4h" of
+[reports/HANDOFF_G4.md](reports/HANDOFF_G4.md); [reports/G4-calibration.md](reports/G4-calibration.md) is the baseline before the tuning (8 of 10 BLOCK).
 
-## Čo skill-gate nezachytí
+## More
 
-**Prístupové údaje z prostredia odoslané po sieti.** Ani pravidlá skill-gate, ani SkillSpector v statickom režime
-nesledujú, kam dáta tečú. Skript, ktorý si prečíta kľúč z premennej prostredia a pošle ho po sieti, preto nemusí dostať
-žiadny nález. Príklad: oficiálny skill `claude-api` (anthropics/skills) obsahuje
-`shared/latency-optimization/latency_probe.py`, ktorý číta `ANTHROPIC_API_KEY` a volá API, a nedostane žiadny nález.
-Pravidlo `rule.env_credential_network` (MEDIUM, REVIEW) je len upozornenie, nie detekcia. Zachytí iba priame čítanie
-premennej, ktorej meno obsahuje KEY, TOKEN, SECRET, PASSWORD alebo CREDENTIAL, a to len v skripte, ktorý používa sieť.
-Meno uložené v premennej nezachytí. Skripty v skille s verdiktom REVIEW si preto vždy prečítaj sám.
+[docs/DESIGN.md](docs/DESIGN.md) (the source of truth) · [docs/G2-enforcement.md](docs/G2-enforcement.md) ·
+[docs/SKILLSPECTOR-UPDATE.md](docs/SKILLSPECTOR-UPDATE.md) (how a new scanner version is taken in) ·
+[docs/G0-upstream-map.md](docs/G0-upstream-map.md) (what was kept, changed and dropped from upstream).
+Tests, no network: `python3.12 -m unittest discover -s tests -t .`
 
-## What Skilleto is not
+## License and credit
 
-Skilleto is **not** a new skill marketplace, a replacement for existing agents, or a mechanism for silently executing untrusted code. It is a **capability-management layer** that helps an agent use the right tools at the right time — and know when not to add more.
-
----
-
-<div align="center">
-
-**Less skill hunting. More doing.**
-
-*Skilleto is an early-stage project.*
-
-[Project vision (upstream)](https://github.com/sgtkingo/Skilleto/blob/main/docs/PROJECT.md) · [MIT License](LICENSE) · [skille.to](https://skille.to) *(planned website)*
-
-</div>
+[MIT](LICENSE). The upstream copyright, `Copyright (c) 2026 sgtkingo`, is kept, and the fork's line is added below it.
+Skilleto and its idea belong to [sgtkingo](https://github.com/sgtkingo/Skilleto). SkillSpector (NVIDIA, Apache-2.0) and
+any other scanner are external tools, never vendored.
