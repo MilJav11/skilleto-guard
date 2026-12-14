@@ -232,6 +232,10 @@ ktorý by sa nedal prebiť. Útoky z fixtúr testovej sady (prompt injection, sk
 na známom skille znamená „najprv si to prečítaj“, nie „je to škodlivé“. Všetkých 14 výsledkov je v tabuľke „Status after G4h“ v
 [reports/HANDOFF_G4.md](reports/HANDOFF_G4.md); [reports/G4-calibration.md](reports/G4-calibration.md) je základ pred ladením (8 z 10 BLOCK).
 
+Neskoršia kontrola 5 populárnych skillov z iných repozitárov, bez akejkoľvek zmeny pravidiel kvôli nej: 2 REVIEW, 2 BLOCK,
+ktoré môžeš po prečítaní prebiť, a 1, ktorý brána nevedela skontrolovať, lebo archív jeho repozitára presahuje limit
+sťahovania 50 MB; žiadny nebol PASS. Podrobnosti: [reports/G5c-validation.md](reports/G5c-validation.md).
+
 ## Viac
 
 [docs/DESIGN.md](docs/DESIGN.md) (zdroj pravdy) · [docs/G2-enforcement.md](docs/G2-enforcement.md) ·

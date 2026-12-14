@@ -228,6 +228,10 @@ a symlink escape) stay BLOCK and cannot be overridden. This is a calibration on 
 rate. A BLOCK on a famous skill means "read this first", not "this is malicious". The 14 results are in the table "Status after G4h" of
 [reports/HANDOFF_G4.md](reports/HANDOFF_G4.md); [reports/G4-calibration.md](reports/G4-calibration.md) is the baseline before the tuning (8 of 10 BLOCK).
 
+A later check of 5 popular skills from other repos, with no rule changed for it: 2 REVIEW, 2 BLOCK that you can override
+after reading, and 1 that the gate could not check because its repository archive is over the 50 MB download limit; none
+was PASS. Details: [reports/G5c-validation.md](reports/G5c-validation.md).
+
 ## More
 
 [docs/DESIGN.md](docs/DESIGN.md) (the source of truth) · [docs/G2-enforcement.md](docs/G2-enforcement.md) ·
