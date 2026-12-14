@@ -9,7 +9,8 @@
 # - Write ALLOWLIST instead of "protected paths must be clean": this repo has uncommitted work between
 #   owner-approved commits, so the wrapper hashes every file (except .git) before and after the run.
 #   Any created, changed or deleted file outside the allowlist fails the run with exit 5.
-#   Allowed: skill_gate/*.py (except model.py, policy.py, claude_hook.py, scanner_map.py, scanner_pin.py, unicode_check.py, try_project.py: security-critical, Claude only), bin/, install.sh.
+#   Allowed: skill_gate/*.py (except model.py, policy.py, claude_hook.py, scanner_map.py, scanner_pin.py, unicode_check.py, try_project.py: security-critical, Claude only), bin/.
+#   install.sh is not allowed: the install path is security-critical, Claude only (owner, G5c 2026-12-14).
 # - HEAD must not move (the executor never commits): exit 5.
 # - Goes through ai-safe with AI_KEY=vibe (Vibe allowance). Keys are never read or printed here.
 # - Model passed explicitly: alias large4 = mistral-large-4 in ~/.vibe/config.toml.
@@ -65,8 +66,8 @@ snapshot > "$out/before.tsv"
 # Executor rules (from tool/executor.sh; they override anything in the task text)
 - You can only read and edit files. You cannot run commands: Claude runs the tests after your run.
   So write code that works by inspection, follow the spec and the given tests exactly, keep the change small (~200 lines).
-- You may create or edit ONLY the files the task names, and only under skill_gate/, bin/ or the file install.sh.
-  Never edit: tests/, docs/, policy/, tool/, CLAUDE.md, skill_gate/model.py, skill_gate/policy.py, skill_gate/claude_hook.py, skill_gate/scanner_map.py, skill_gate/scanner_pin.py, skill_gate/unicode_check.py, skill_gate/try_project.py, any other file.
+- You may create or edit ONLY the files the task names, and only under skill_gate/ or bin/.
+  Never edit: install.sh, tests/, docs/, policy/, tool/, CLAUDE.md, skill_gate/model.py, skill_gate/policy.py, skill_gate/claude_hook.py, skill_gate/scanner_map.py, skill_gate/scanner_pin.py, skill_gate/unicode_check.py, skill_gate/try_project.py, any other file.
   If the task seems to need that, stop and say so. Changing a test to make it pass is forbidden.
 - Python 3.12, standard library only. No new dependencies, no network calls at import time, no secrets.
 - Files the task lists under "Read first" are the only context you need; read them before writing code.
@@ -117,7 +118,7 @@ fi
 snapshot > "$out/after.tsv"
 changed="$( { diff <(sort -k2 "$out/before.tsv") <(sort -k2 "$out/after.tsv") || true; } | sed -n 's/^[<>] [^\t]*\t//p' | sort -u)"
 printf '%s\n' "$changed" > "$out/changed.txt"
-violations="$(printf '%s\n' "$changed" | grep -vE '^(skill_gate/[A-Za-z0-9_]+\.py|bin/[A-Za-z0-9_.-]+|install\.sh)$' | grep -v '^$' || true)"
+violations="$(printf '%s\n' "$changed" | grep -vE '^(skill_gate/[A-Za-z0-9_]+\.py|bin/[A-Za-z0-9_.-]+)$' | grep -v '^$' || true)"
 violations="$(printf '%s\n%s\n' "$violations" "$(printf '%s\n' "$changed" | grep -E '^skill_gate/(model|policy|claude_hook|scanner_map|scanner_pin|unicode_check|try_project|__init__)\.py$' || true)" | grep -v '^$' || true)"
 echo "executor: files changed during the run:" >&2
 printf '%s\n' "$changed" | sed 's/^/  /' >&2
