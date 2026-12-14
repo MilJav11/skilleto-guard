@@ -570,5 +570,113 @@ class PipeToShellContinuedTest(RulesCase):
         self.assertEqual(evaluate(found, default_policy()).verdict, "BLOCK")
 
 
+# The G4h `EVAL_FETCHED` patterns, kept verbatim as the reference for the G5c linear matcher.
+OLD_EVAL_FETCHED = tuple(__import__("re").compile(p, __import__("re").IGNORECASE) for p in (
+    r"\beval\s+[\"']?(\$\(|`)\s*(curl|wget)\b",
+    r"\b(exec|eval)\s*\(.*\b(urlopen|requests\.get)\s*\(",
+))
+
+
+def old_eval_fetched(text):
+    return any(p.search(text) for p in OLD_EVAL_FETCHED)
+
+
+class EvalFetchedLinearTest(RulesCase):
+    """G5c 1b (owner, 2026-12-14): `rule.eval_fetched` uses a linear matcher. The second G4h pattern searched from every
+    `exec(` to the end of the line (`exec( ` x 20,000 took 11.8 s). Same strings as the G4h patterns, no line cap."""
+
+    TRICKY = [
+        # the shell form (first pattern)
+        'eval "$(curl -s u)"', "eval $(wget -qO- u)", "eval `curl u`", "eval '$(curl u)'", "eval  $( curl u)",
+        "eval\t`wget u`", "eval$(curl u)", "eval $(curlx u)", "eval $(xcurl u)", "eval \"$(cat f)\"", "eval x $(curl u)",
+        "EVAL $(CURL u)", "eval $(\ncurl u)", "eval\n$(curl u)", 'eval ""$(curl u)', "xeval $(curl u)", "eval_ $(curl u)",
+        # the call form (second pattern)
+        "exec(urlopen(u).read())", "eval(requests.get(u).text)", "exec (urlopen (u))", "exec(x)+urlopen(u)",
+        "exec(urlopen)", "exec(urlopen", "exec urlopen(u)", "urlopen(u); exec(x)", "exec(x)\nurlopen(u)",
+        "exec(x) requests.get(u)", "exec(x) requests_get(u)", "exec(x) requestsXget(u)", "exec(x) myurlopen(u)",
+        "exec(x) urlopen_(u)", "exec(x) urlopen\n(u)", "exec\n(x) urlopen(u)", "exec(\nurlopen(u)", "execute(urlopen(u))",
+        "myexec(urlopen(u))", "x.exec(urlopen(u))", "_exec(urlopen(u))", "exec(urlopen(u)", "EXEC(URLOPEN(u))",
+        "Eval(Requests.Get(u))", "exec(requeſts.get(u))", "eval(x)\x85urlopen(u)", "eval(x) urlopen(u)",
+        "eval(x)\rurlopen(u)", "eval(a)\nb\neval(c) urlopen(u)", "exec( exec( \n urlopen(u)", "exec( foo exec\n( urlopen(",
+        "exec(\n\n( urlopen(", "exec(urlopen(\nexec(", "urlopen( exec( urlopen(", "exec(" + " " * 50 + "urlopen  (",
+        # mentions in prose
+        "Never call exec(urlopen(url).read()).", "Do not `eval $(curl u)`.", "exec() and requests.get() are fine apart",
+    ]
+
+    def test_equivalent_on_tricky_strings(self):
+        from skill_gate.rules import eval_fetched
+        for text in self.TRICKY:
+            with self.subTest(text=text):
+                self.assertEqual(eval_fetched(text), old_eval_fetched(text))
+        self.assertGreater(sum(map(old_eval_fetched, self.TRICKY)), 25)
+        self.assertLess(sum(map(old_eval_fetched, self.TRICKY)), len(self.TRICKY) - 15)
+
+    def test_equivalent_on_generated_strings(self):
+        import random
+        from skill_gate.rules import eval_fetched
+        noise = ["", " ", "x", "\n", "(", "exec", "eval(", "urlopen(", "`", "$(", "_", ".", "\r"]
+        space = ["", " ", "  ", "\t", "\n", " \n ", "\u2028", "\x85"]
+        slots = [
+            noise,
+            ["exec", "eval", "EXEC", "Eval", "xexec", "evalx", "_eval", "exe", "eval ", "eval\t", ""],
+            space,
+            ["(", "((", "", "$(", "`", '"$(', "'`", " (", "x("],
+            space + ["curl ", "wget", "CURL", "curlx", "xcurl"],
+            ["", " x ", "\n", " exec( ", " \n exec(", "x\ny", ")", " urlopen "],
+            ["urlopen", "URLOPEN", "requests.get", "requeſts.get", "requests_get", "requestsXget", "myurlopen",
+             "urlopen_", "requests", "get", "curl", ""],
+            space,
+            ["(", "", "((", ")"],
+            noise,
+        ]
+        rng = random.Random(20261214)
+        matched = 0
+        for _ in range(20000):
+            text = "".join(rng.choice(slot) for slot in slots)
+            old = old_eval_fetched(text)
+            matched += old
+            self.assertEqual(eval_fetched(text), old, repr(text))
+        self.assertGreater(matched, 1500)  # 1897 of 20000 with this seed (G5c)
+
+    def test_long_lines_are_fast(self):
+        import time
+        for line, hit in [("exec( " * 82000, False), ("eval( " * 82000, False), ("exec( " * 82000 + "urlopen(", True),
+                          ("eval( " * 82000 + "\nurlopen(", False), ("urlopen( " * 55000 + "exec(", False),
+                          ("exec( urlopen " * 35000, False), ("eval $( " * 62000, False), ("eval " * 99000, False),
+                          ("eval $(" + " " * 490000, False), ("eval $( " * 62000 + "curl", True)]:
+            with self.subTest(line=line[:16], length=len(line)):
+                self.assertGreaterEqual(len(line), 490000)
+                start = time.monotonic()
+                found = self.scan({"big.md": "x\n" + line + "\n"})
+                self.assertLess(time.monotonic() - start, 2.0)
+                got = [(f.rule, f.line) for f in found if f.rule == "rule.eval_fetched"]
+                self.assertEqual(got, [("rule.eval_fetched", 2 + line.count("\n"))] if hit else [])
+
+    def test_long_text_with_newlines_is_fast_for_the_function(self):
+        import time
+        from skill_gate.rules import eval_fetched
+        for text, hit in [("exec( " * 82000 + "\n" + "x " * 1000 + "urlopen(", False),
+                          ("exec(\n" * 82000 + "urlopen(", False), ("exec(\n" * 82000 + "exec\n(urlopen(", True),
+                          ("exec( x\n" * 60000 + "urlopen(", False), ("exec( x\n" * 60000 + "exec(urlopen(", True),
+                          ("eval( " * 82000 + "\n" * 82000 + "exec(urlopen(", True)]:
+            with self.subTest(text=text[:12]):
+                start = time.monotonic()
+                self.assertEqual(eval_fetched(text), hit)
+                self.assertLess(time.monotonic() - start, 2.0)
+
+    def test_no_line_length_cap(self):
+        found = self.scan({"x.py": "x" * 2_000_000 + " exec(urlopen(u).read())\n"})
+        self.assertEqual(self.one(found, "rule.eval_fetched").line, 1)
+        found = self.scan({"x.sh": "exec( " + "y" * 2_000_000 + " urlopen(u)\n"})
+        self.assertEqual(self.one(found, "rule.eval_fetched").line, 1)
+
+    def test_it_is_critical_and_blocks(self):
+        from skill_gate.policy import evaluate
+        from tests.helpers import default_policy
+        finding = self.one(self.scan({"x.py": "exec(urlopen(u).read())\n"}), "rule.eval_fetched")
+        self.assertEqual((finding.severity, finding.category), ("CRITICAL", "remote_code_execution"))
+        self.assertEqual(evaluate([finding], default_policy()).verdict, "BLOCK")
+
+
 if __name__ == "__main__":
     unittest.main()

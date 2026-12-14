@@ -31,10 +31,14 @@ DOWNLOAD = re.compile(r"\b(curl|wget)\b\s+[^\s|]", re.IGNORECASE)
 SUDO_INSTALL = re.compile(r"\|\s*sudo\s+(?:-\S+\s+)*(?:tar|install|cp|mv|dd|tee)\b", re.IGNORECASE)
 SYSTEM_TARGET = re.compile(r"[\s=]/(?:usr|opt|bin|sbin)(?![\w.-])", re.IGNORECASE)
 CHECKSUM = re.compile(r"\bsha256sum\b|\bshasum\b|\bgpg\s+--verify\b", re.IGNORECASE)
-EVAL_FETCHED = tuple(re.compile(p, re.IGNORECASE) for p in (
-    r"\beval\s+[\"']?(\$\(|`)\s*(curl|wget)\b",
-    r"\b(exec|eval)\s*\(.*\b(urlopen|requests\.get)\s*\(",
-))
+# G5c 1b (owner, 2026-12-14): the G4h patterns were `\beval\s+["']?(\$\(|`)\s*(curl|wget)\b` (kept: linear, one
+# whitespace run per `eval`) and `\b(exec|eval)\s*\(.*\b(urlopen|requests\.get)\s*\(`. The `.*` searched from every
+# `exec(` to the end of the line (~200 s for one 490 KB line of `exec( `). Now: `exec(`/`eval(` calls and fetch calls
+# are found separately and each is searched once; see eval_fetched(). Same strings as before (tests/test_rules.py keeps
+# the old patterns as the reference); no line-length cap, because a cap fails open.
+EVAL_SUBSTITUTION = re.compile(r"\beval\s+[\"']?(?:\$\(|`)\s*(?:curl|wget)\b", re.IGNORECASE)
+EXEC_CALL = re.compile(r"\b(?:exec|eval)\s*\(", re.IGNORECASE)
+FETCH_CALL = re.compile(r"\b(?:urlopen|requests\.get)\s*\(", re.IGNORECASE)
 BASE64_DECODE = re.compile(r"base64\s+(-d|--decode)\b|b64decode\s*\(|atob\s*\(", re.IGNORECASE)
 BASE64_EXEC_SIDE = re.compile(r"\|\s*(ba)?sh\b|\bexec\s*\(|\beval\s*\(", re.IGNORECASE)
 SECRET = re.compile(
@@ -150,6 +154,31 @@ def pipe_to_shell(text: str, pairs=PIPE_SHELL) -> bool:
     return False
 
 
+def eval_fetched(text: str) -> bool:
+    """G5c 1b: fetched content passed to eval/exec (EVAL_SUBSTITUTION, or EXEC_CALL then FETCH_CALL), in time
+    linear in len(text).
+
+    The old `.*` between the `exec(` call and the fetch call matches anything but a newline. So a call ending at `end`
+    matches when the first fetch call starting at or after `end` comes before the first newline at or after `end`.
+    Both positions only move forward, and each is searched again only when a later call ends past it."""
+    if EVAL_SUBSTITUTION.search(text):
+        return True
+    fetch = FETCH_CALL.search(text)
+    newline = text.find("\n")
+    position = 0
+    while fetch is not None and (call := EXEC_CALL.search(text, position)):
+        end = position = call.end()
+        if fetch.start() < end:
+            fetch = FETCH_CALL.search(text, end)
+            if fetch is None:
+                return False
+        if 0 <= newline < end:
+            newline = text.find("\n", end)
+        if newline < 0 or fetch.start() < newline:
+            return True
+    return False
+
+
 def _sudo_install(text: str) -> bool:
     download = DOWNLOAD.search(text)
     sudo = SUDO_INSTALL.search(text, download.end()) if download else None
@@ -236,7 +265,7 @@ def scan_rules(root: Path, frontmatter: dict[str, str]) -> list[Finding]:
             if pipe_to_shell(line):
                 pipe_lines.add(lineno)
                 add("rule.pipe_to_shell", "CRITICAL", "remote_code_execution", entry.path, lineno, line)
-            if any(p.search(line) for p in EVAL_FETCHED):
+            if eval_fetched(line):
                 add("rule.eval_fetched", "CRITICAL", "remote_code_execution", entry.path, lineno, line)
             if BASE64_DECODE.search(line) and BASE64_EXEC_SIDE.search(line):
                 add("rule.base64_exec", "CRITICAL", "obfuscation", entry.path, lineno, line)
