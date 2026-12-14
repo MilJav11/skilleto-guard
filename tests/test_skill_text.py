@@ -165,3 +165,26 @@ class G4eWordingTest(unittest.TestCase):
         self.assertNotIn("is never installable", skill)
         self.assertIn("skill-gate check owner/repo --skill name [--path <folder>]", workflow)
         self.assertIn("give `install` the same `--path`", workflow)
+
+
+class G4fWordingTest(unittest.TestCase):
+    """G4f F4b, F4d, F4f: search consent, thin wrappers, skills picked up mid-session (host-dependent)."""
+
+    def setUp(self):
+        self.skill = (REPO / "skills/skilleto-guard/SKILL.md").read_text(encoding="utf-8")
+        self.workflow = (REPO / "skills/skilleto-guard/references/workflow.md").read_text(encoding="utf-8")
+
+    def test_explicit_search_request_is_gate_a_consent(self):
+        self.assertIn("An explicit request from the owner to search for a skill is that consent", self.skill)
+        self.assertIn("that request is the consent; do not ask again", self.workflow)
+
+    def test_thin_wrapper_sentence(self):
+        self.assertIn("thin wrapper that loads or calls another skill, check that skill too", self.workflow)
+
+    def test_no_claim_that_skills_need_a_new_session(self):
+        self.assertNotIn("not active in this session", self.workflow)
+        self.assertNotIn("applies from a new session", self.workflow)
+        self.assertIn("Some hosts pick up a new skill in the running session", self.workflow)
+
+    def test_plugin_limit_is_stated(self):
+        self.assertIn("Skills that come with host plugins never pass the gate", self.workflow)

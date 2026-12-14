@@ -467,3 +467,222 @@ the hook rule by Claude).
   `reports/G4e-live-test-results.md`, with the ledger line, lock entry and hook outputs quoted as data.
 
 Then stop at the G4f checkpoint.
+
+## G4f: owner answers (2026-12-14)
+
+- F2: `try` goes behind the owner's permission prompt (ask rule + hook).
+- F3 source: one fixed HTTPS JSON endpoint through skill-gate's own network code, no npx, only after verifying it is
+  official and documented (skills.sh or GitHub API); URL and evidence into DESIGN; if none can be verified: stop and ask.
+- F3: radar is not behind the permission prompt.
+- Ownership: F0, F1 and the isolation part of F2 by Claude; the rest through `tool/executor.sh`.
+
+## F4: live test G4e (owner run, 2026-12-14)
+
+Result: COMPLETE, all 11 expected decisions in `docs/G4e-live-test.md` held. Verified by the owner:
+- the ask rule for `skill-gate install` overrides auto mode (Claude Code: "Rule Bash(skill-gate install *) from shared
+  project settings overrides auto mode");
+- 9a: hook deny on `$`; 9b: Claude refused `cp` on its own (the hook was not needed);
+- step 11 probes exact: deny / ask / deny;
+- installs of `grilling` (REVIEW, `--accept-review`) and `grill-me` (PASS) wrote ledger and lock;
+- step 10: no audit warning.
+
+Observations and their tasks (all done in G4f, see below): F4a plugin skills bypass gate and audit (Claude used
+`superpowers:brainstorming`, a plugin skill); F4b an explicit search request should count as gate A consent; F4c the
+denial for a read with variables gave no hint how to read; F4d `grilling` is a thin wrapper around another skill; F4e
+cleanup text after F1; F4f Claude Code showed "1 skill available" right after the install, in the same session.
+
+## Status after G4f (2026-12-14, not committed; waiting for the owner's OK)
+
+Done (Claude = written by Claude by the owner's assignment for G4f, not a takeover after failed runs; M = Mistral via
+`tool/executor.sh`):
+
+- **F0** (Claude, `cli.py`, 3 lines): `shlex.quote` on path and project in both `adopt` hint lines. Tests: project path with a
+  space and an apostrophe; the printed line `shlex.split`s back to the same argv (REVIEW and override hints).
+- **F1** (Claude, `gate.py` `_uninstall_adopted`, `cli.py` 2 lines): `uninstall` of a `local:` entry moves the folder to
+  `<cache>/backups/<name>-<stamp>[-N]/` (`_contained_dir` + `make_backup`), then removes the lock entry and writes
+  `uninstall | <name> | local:<path>@<tree hash> | <verdict> | by <user> | moved to <backup>` (`(it had drifted from the
+  lock)` appended when the tree hash differs). Any failure of the move (exception, source still there, result outside the
+  backups folder or a symlink) -> GateError, lock and ledger unchanged, nothing deleted. A `|`/newline in the backups path
+  is refused before anything moves. Folder already gone -> entry removed, note `folder was already missing` (my default;
+  the spec did not say). A file in place of the folder -> refused. Installed skills unchanged (delete, restore backup).
+  CLI prints `the folder was moved to <path> (not deleted)`. Note: if the project and the cache are on different file
+  systems, `shutil.move` copies and then deletes the source; a failed copy leaves a partial copy in backups and never
+  touches the source.
+- **F2 isolation** (Claude, new `skill_gate/try_project.py`, added to the executor deny list in `tool/executor.sh`):
+  `make_try_project` resolves `/tmp` first (macOS `/tmp` -> `/private/tmp` is not refused), refuses a base inside HOME,
+  skill-gate cache or data, creates `skill-try-<random>` with `mkdtemp` (0700), refuses it if not empty, linked or inside
+  HOME/state, creates `.claude/skills`; `check_try_target` (before and after the copy): absolute real `skill-try-*`
+  project, target directly in `.claude/skills` with a valid name, no symlink below the project, existence as expected,
+  resolved target inside the project; `discard_try_project` removes only empty folders (os.rmdir) after a refusal.
+- **F2 wiring** (M run g4f-f2-a, exit 0, no code fix): `_install_checked` split out of `install` (unchanged behaviour),
+  `gate.try_skill` (check; BLOCK always refused, no override parameter; REVIEW needs `--accept-review`; E3 name collision
+  guard applies, also against user-scope skills, since the trial session loads them), CLI `try` (`--path`,
+  `--accept-review`, `allow_abbrev=False`, exit 0/20/30; prints `cd <dir>`, `claude`, `rm -rf <dir>` one per line, quoted,
+  and "note: try is not a sandbox: the skill runs with your normal permissions in that session"), `Bash(skill-gate try *)`
+  in `permissions.ask`. One test of mine was outdated (`test_errors` expected "try not available" -> 30); I removed that
+  line (test change, not executor code).
+- **F2 hook** (Claude, `claude_hook.py`): `try` is sensitive (canonical -> ask, other forms and any `$` -> deny). Known
+  cost, pinned by a test: `skill-gate check owner/repo --skill try` is denied, as `--skill adopt` already was.
+- **F3: not started, blocked on the discovery source** (see "F3 source: question for the owner").
+- **F4a** (M run g4f-f4a-a, exit 0, no code fix: `Paths.plugins`, `audit_report["plugin_managed"]`, audit CLI lines;
+  Claude: `HookContext.plugins`, SessionStart block "plugin skills (plugin-managed, not gate-controlled)" to the owner only,
+  capped at 20 lines and 10 skill names, control characters stripped). Facts, official docs (code.claude.com/docs/en/...):
+  `plugins/loading.md` "Find plugins on disk": plugins root `~/.claude/plugins` unless `CLAUDE_CODE_PLUGIN_CACHE_DIR`;
+  every marketplace plugin is copied to `cache/<marketplace>/<plugin>/<version>/`; `installed_plugins.json` and
+  `known_marketplaces.json` are internal records (not read by skill-gate). `skills.md`: plugin skills are
+  `<plugin>/skills/<skill>/SKILL.md`, invoked as `/plugin-name:skill-name`. `hooks.md`: no hook event for a plugin install;
+  an owner-typed `/plugin` is not a tool call. But `plugins/cli-reference.md` documents `claude plugin install <plugin>
+  [--scope user|project|local] [-y]`, `claude plugin enable`, `claude plugin marketplace add <source>`: if Claude runs
+  those through Bash, PreToolUse sees them, and the hook currently has no opinion (open question 7). `plugins/org.md`: only managed settings
+  (`strictKnownMarketplaces`, `blockedMarketplaces`, managed `enabledPlugins`) restrict installs.
+- **F4b, F4d, F4f** (Claude, skill texts; proposals until the owner approves): SKILL.md step 3 and workflow.md gate A: an
+  explicit request from the owner to search for a skill is the consent. workflow.md: thin wrapper -> check the skill it
+  calls too; plugin skills never pass the gate. F4f: official docs (`skills.md`, "Edit a skill during a session"): "Claude
+  Code watches skill directories for file changes ... picks up the change within the current session"; "If a new skill
+  doesn't appear, run `/reload-skills`." The two "new session" sentences in workflow.md are replaced by host-neutral
+  wording (the text must not name a host, `tests/test_skill_text.py`). Sizes: SKILL.md 2756 B, workflow.md 5686 B.
+- **F4c** (Claude, `claude_hook.py`): rule 3 denial unchanged; if the command contains `$` or a backtick, the reason adds
+  "write each path out literally (no `$`, substitution or loop, e.g. the quarantine path from the `check` output), or use
+  the Read tool". A plain `cat $HOME/.claude/skills/...` was and stays allowed (no substitution).
+- **F4e** (Claude): `docs/G4e-live-test.md` status, step 8 (mid-session pickup) and cleanup (backups after F1).
+- Same-name question from G4d/G4e, now answered by the docs (`skills.md`, "How a skill gets its command name"): in a
+  personal or project skill folder the frontmatter `name` sets the `/` command and "the directory name also invokes the
+  skill". So both names matter, which is what the E3 guard checks.
+- Docs: `docs/G2-enforcement.md` (ask list, rule 1 `try`, rule 3 hint, SessionStart plugins).
+
+Tests: 569 OK, 3 skipped (was 472); `SKILL_GATE_REAL_SCANNER=1` under `unshare -rn` 3/3 OK.
+Mutation checks (fresh copy per mutation, `-B`, no bytecode; the harness prints mutations whose text is not found: none):
+61 mutations over F0, F1, try_project, hook (try, hint, plugin block), try wiring, settings, plugin audit. 57 caught,
+5 of them only after a new test (ledger separator in the backups path, a file in place of the adopted folder, plugin
+line cap, quoting with a space in the base, plugin version with a `skills/` folder but no SKILL.md). 4 equivalent
+(redundant layers): the final `check_try_target` in `make_try_project` (folders just created by mkdir), the
+resolved-target check behind the per-component symlink check, `entry["path"] == target` behind `check_try_target`, the
+`is_dir()` filter behind the OSError fallback in `_plugin_skills`.
+Executor runs in G4f: 2, both exit 0, both passed review without a code fix.
+
+### F3 source: question for the owner (stopped as instructed)
+
+No endpoint meets "one fixed HTTPS JSON endpoint, official and documented, usable without credentials":
+- skills.sh documented API `GET https://skills.sh/api/v1/skills/search?q=` (https://skills.sh/docs/api): needs a Vercel
+  OIDC token ("Authorization: Bearer $VERCEL_OIDC_TOKEN"; rate table has only an "Authenticated" row; 401 without it,
+  checked live). Not usable from a local CLI.
+- skills.sh `GET https://skills.sh/api/search?q=` works without a token (what `npx skills find` calls:
+  vercel-labs/skills `src/sources/search.ts` at `5deb813bf1b5f9aff791109d684f9d1b82024107`), returns `source`, `skillId`,
+  `name`, `installs`, no description, no folder path. Not on the docs page; https://skills.sh/terms only says "Use of the
+  public API is rate-limited per IP". Undocumented.
+- GitHub REST API (documented, https://docs.github.com/en/rest/search/search and /rest/git/trees): repository search by
+  topic (unauthenticated 10 requests/minute; topic results are noisy, the top `topic:agent-skills` hit looked like star
+  spam), then a second endpoint, `git/trees/<sha>?recursive=1` (60 requests/hour unauthenticated), to find
+  `skills/<name>/SKILL.md`. Two endpoints on one host, no install counts.
+Evidence came from a research subagent's web fetches (quotes above); I did not re-fetch the pages myself.
+Options: (A) GitHub API, two fixed endpoints on `api.github.com`, both counted in the budget; (B) skills.sh
+`/api/search` although undocumented; (C) a curated repo list in `radar/interests.json` plus the GitHub trees endpoint
+only (no search). Recommended default: A. DESIGN is not edited until you choose.
+
+### Proposed DESIGN text (not applied; owner approves)
+
+- Section 4, `uninstall` row: "Remove using the lock entry; restore backup if one exists; ledger line. An adopted skill
+  (`local:` source) is never deleted: its folder is moved to `~/.cache/skill-gate/backups/<name>-<timestamp>/` and the
+  ledger line names that path; if the move fails, the lock entry stays (G4f F1)."
+- Section 4, `try` row: "`try <source> --skill <name> [--path <folder>] [--accept-review]` | `check`, then install a PASS
+  (or a REVIEW with `--accept-review`; never a BLOCK, no override) into a new `/tmp/skill-try-<random>/.claude/skills/`
+  with its own lock and ledger; prints `cd <dir>`, `claude` and `rm -rf <dir>`. Never touches real skill folders or the
+  user scope. Behind the owner's permission prompt. Not a sandbox: the trial session runs with the owner's permissions."
+- 4.3 Backups: "... before any overwrite, and for an adopted skill on uninstall (G4f F1)."
+- Section 5, ask list: add `Bash(skill-gate adopt *)` and `Bash(skill-gate try *)`. Honest limits: "Skills from Claude
+  Code plugins never pass the gate: an owner's `/plugin` install is invisible to hooks; `audit` lists plugin skills as
+  plugin-managed."
+
+### Proposed README sentence (Slovak, owner approves)
+
+"Pluginy Claude Code (`/plugin`) prinášajú vlastné skilly, ktoré skill-gate nekontroluje: inštaláciu cez `/plugin`
+nevidí žiadny hook. `skill-gate audit` ich len vypíše ako „plugin-managed, not gate-controlled“."
+
+### Open questions (each with a recommended default)
+
+1. F3 discovery source: see above. Default: A (GitHub API, two endpoints).
+2. The hook protects `.claude/skills` but not `~/.claude/plugins/`: a SKILL.md written into the plugin cache by a tool
+   call would load without the gate. Default: add `.claude/plugins` (and `CLAUDE_CODE_PLUGIN_CACHE_DIR`) to the protected
+   paths (Write/Edit deny, Bash read-only); `/plugin` itself is not a tool call, so it stays unaffected.
+3. CLAUDE.md executor line: add `try_project` to the Claude-only modules (`tool/executor.sh` already refuses it).
+   Default: yes.
+4. Mid-session pickup: should SKILL.md (not only workflow.md) say it? Default: no (size; workflow.md is read at check time).
+5. `try` creates only `.claude/skills` in the throwaway project: no `.claude/settings.json`, so the trial session for an
+   untrusted skill runs without skill-gate's hooks, ask rules and deny rules. "Never touches real skill folders" holds for
+   the `try` command, not for what the trial session does. Default: `try` also merges the claude-code fragment into the
+   throwaway project (executor task, `gate.py`/`claude_settings.py`); not coded without your OK.
+6. Plugin skills outside the documented layout: on this machine (names listed read-only) the audit shows superpowers
+   7.0.2 from two marketplaces (15 skills each, `cache/<marketplace>/superpowers/7.0.2/skills/`), but NOT the active
+   `claude-for-nonprofits` plugin, whose skills are in `~/.claude/plugins/synced/<id>/claude-for-nonprofits/skills/`
+   (a layout the official docs do not describe). Default: also list `<plugins root>/synced/*/<plugin>/skills/*/SKILL.md`,
+   marked "layout not documented"; executor task after your OK.
+7. `claude plugin install|enable|update|marketplace add` run by Claude through Bash installs plugin skills past the gate;
+   the hook sees the command but has no opinion. Default: deny them in hook rule 2 like `skills add` (Claude, `claude_hook.py`),
+   plus `Bash(claude plugin install *)` in `permissions.deny`; the owner keeps `/plugin` and their own shell.
+
+### Not verified
+
+- `try` end to end in a real Claude Code session (the throwaway project, the ask prompt for `skill-gate try`, workspace
+  trust in `/tmp/skill-try-*`). Unit tests with FakeScanner and fake downloads only.
+- Plugin layout on this machine: the audit follows the documented layout only; plugins with a custom `skills` path in
+  `plugin.json`, `--plugin-dir` sideloads and `--add-dir` skills are not listed. Old plugin versions still in the cache
+  are listed even if no longer enabled (the enabled state is not read).
+- The exact Claude Code version that added live skill reload (not found in the part of the changelog that was read).
+- `try` isolates skill folders, not the machine: the trial session has the owner's normal permissions and user-scope skills.
+- Docs quotes for F4a, F4f, the frontmatter-name answer and the `claude plugin` CLI come from a research subagent's
+  fetches of the official docs (the `skills.md` quotes for F4f and `name` were fetched a second time and confirmed
+  verbatim); I did not open the pages myself.
+- Stale "new session" wording outside the skill texts, not edited: `README.md:62` (README text is the owner's to approve),
+  `docs/G3-scenarios.md:45` (expected decisions recorded before the G3 run; a historical record).
+
+### G5 final live test: additions to the plan (owner request 2026-12-14)
+
+1. A real `skill-gate install ... --override "<reason>"` of a BLOCK skill, e.g. obra/superpowers `systematic-debugging`
+   (calibration: overridable BLOCK; re-check first), approved in the permission prompt; then lock `override` record and
+   ledger note.
+2. `skill-gate uninstall` of an adopted skill (after F1): the folder ends in `~/.cache/skill-gate/backups/`, ledger
+   `moved to ...`, audit clean.
+3. Capture the SessionStart message of step 7 (now also with the plugin-skills block, since superpowers is installed).
+4. Also: one `skill-gate try` (ask prompt, start and cleanup commands), and `/reload-skills` if an installed skill does
+   not show up in the same session.
+
+Then stop at the G4f checkpoint.
+
+## G4f closed (2026-12-14): owner answers
+
+G4f approved; all changes listed as made without pre-approval are kept; F1 behaviour for a missing folder is fine.
+Answers to the open questions: 1) F3 source: new design, task F3 below. 2) deny `claude plugin install|enable|marketplace
+add` through Bash: yes. 3) protect `~/.claude/plugins/`: yes. 4) list `plugins/synced` marked "layout not documented": yes.
+5) `try` also writes the enforcement settings into the trial project: yes. 6) `try_project` in the CLAUDE.md Claude-only
+list, nothing else: yes. Fix the stale "new session" text in `README.md:62` and `docs/G3-scenarios.md:45`: done.
+Items 2-5 are security-critical and assigned to Claude (owner), so no executor runs for them.
+
+### Done after the answers (Claude)
+
+- 2 (`claude_hook.py`, `claude_settings.py`): rule 2 denies `claude plugin install|enable` and `claude plugin marketplace
+  add` (text match within one command, also `plugins`, `claude-code`, any path, any letter case, dequoted tokens and
+  unparseable text, inside `sh -c`); `permissions.deny` gets `Bash(claude plugin install *)`, `Bash(claude plugin enable *)`,
+  `Bash(claude plugin marketplace add *)`. `list`, `details`, `disable`, `uninstall`, `marketplace list` keep no opinion.
+  Known fail-closed cost (tested): a commit message quoting `claude plugin install` is denied. Not covered: `claude plugin
+  update` (not in the owner's list; it updates an installed plugin's content without the gate) - open question.
+- 3 (`claude_hook.py`, `claude_settings.py`): any `.claude/plugins` path part and the `CLAUDE_CODE_PLUGIN_CACHE_DIR` root are
+  protected (file tools denied, also through symlinks and any letter case; Bash only read-only); the word `plugins` next to a
+  tool folder counts like `skills`; `Edit(~/.claude/plugins/**)` in `permissions.deny`.
+- 4 (`gate.py`, `cli.py`, `claude_hook.py`): `<plugins root>/synced/<id>/<plugin>/skills/*/SKILL.md` listed after the
+  documented cache entries, `marketplace: "synced"`, `version: <id>`, `note: "layout not documented"`, shown as
+  `[layout not documented]` in `audit` and `(layout not documented)` in the SessionStart message.
+- 5 (`gate.py`, `cli.py`): after the install and the post-copy check, `try_skill` runs `claude_settings.enable` on the
+  trial project with the launcher `bin/skill-gate` of this runtime (`gate.TRY_LAUNCHER` == `cli.LAUNCHER_PATH`); anything
+  but a fresh `<project>/.claude/settings.json` is an error ("do not start a session there"). The CLI prints
+  `skill-gate enforcement is on there: <settings path>`. Hooks still run only after the workspace trust dialog.
+- 6: CLAUDE.md executor line lists `try_project`. Stale text: `README.md` (Claude Code picks up a new skill in the running
+  session, `/reload-skills`; other hosts may need a new session), `docs/G3-scenarios.md` scenario 2 and its deviation line.
+- Docs: `docs/G2-enforcement.md` (protected paths, rule 2, SessionStart).
+
+Tests: 587 OK, 3 skipped; real scanner 3/3 under `unshare -rn`. Mutation checks: 31 more mutations (plugin CLI rule, plugin paths, settings, synced listing,
+try settings): 30 caught, 3 of them only after a new test (unparseable `claude plugin install 'x`, a separator before
+`plugin`, a synced plugin whose `skills/` holds no SKILL.md); 1 equivalent (the `.claude/plugins` text pattern is backed
+by the tool-folder + `plugins` word rule). G4f total: 92 mutations, 87 caught, 5 equivalent.
+
+Still open: the DESIGN text proposals above (uninstall row, `try` row, 4.3 backups, section 5) are not applied; add to
+them the plugin protections and `try` enforcement settings. `claude plugin update`: default deny like install (owner).

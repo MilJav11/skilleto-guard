@@ -11,6 +11,7 @@ import argparse
 import getpass
 import json
 import os
+import shlex
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,6 +26,7 @@ from .gate import audit_report as gate_audit_report
 from .gate import check as gate_check
 from .gate import install as gate_install
 from .gate import list_installed, uninstall as gate_uninstall
+from .gate import try_skill as gate_try
 from .model import GateError
 from .policy import load_policy
 from .state import Paths
@@ -108,9 +110,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--project", default=".")
     p.add_argument("--quiet", action="store_true")
 
-    p = sub.add_parser("try", help="try a skill in a throwaway project (not available before G4)")
+    p = sub.add_parser("try", help="install a checked skill into a throwaway project under /tmp", allow_abbrev=False)
     p.add_argument("source")
     p.add_argument("--skill", required=True)
+    p.add_argument("--path", default=None)
+    p.add_argument("--accept-review", action="store_true")
 
     sub.add_parser("radar", help="skill radar digest (not available before G4)")
 
@@ -209,8 +213,8 @@ def _cmd_adopt(args, rt, stdout, stderr) -> int:
         result = error.result
         _emit(result.to_dict(), stdout)
         hint_kind = _print_summary(result, stderr)
-        path = result.to_dict()["source"][len("local:"):]
-        project = str(Path(args.project).resolve())
+        path = shlex.quote(result.to_dict()["source"][len("local:"):])  # F0: the hint must parse back to the same argv
+        project = shlex.quote(str(Path(args.project).resolve()))
         if hint_kind == "review":
             print(f"skill-gate adopt {path} --project {project} --token {result.token} --accept-review",
                   file=stderr)
@@ -231,6 +235,8 @@ def _cmd_uninstall(args, rt, stdout, stderr) -> int:
     result = gate_uninstall(args.name, args.scope, rt, args.project)
     _emit(result, stdout)
     print(f"uninstalled {result['name']} from {result['scope']} scope", file=stderr)
+    if result.get("moved_to"):  # G4f F1: an adopted folder is kept in the backups folder
+        print(f"the folder was moved to {result['moved_to']} (not deleted)", file=stderr)
     return 0
 
 
@@ -247,24 +253,49 @@ def _cmd_audit(args, rt, stdout, stderr) -> int:
     report = gate_audit_report(_scopes(args.scope), rt, args.project)
     problems = report["problems"]
     host_managed = report["host_managed"]
+    plugin_managed = report["plugin_managed"]
 
     def host_line(entry: dict) -> str:
         return _safe(f"skill-gate audit: host-managed (not gate-controlled) {entry['scope']} {entry['name']} "
                      f"{entry['path']} ({entry['entries']} entries)")
 
+    def plugin_line(entry: dict) -> str:
+        n = len(entry["skills"])
+        return _safe(f"skill-gate audit: plugin-managed (not gate-controlled) {entry['plugin']}@{entry['marketplace']} "
+                     f"{entry['version']} {entry['path']} ({n} skill{'s' if n != 1 else ''})"
+                     + (f" [{entry['note']}]" if entry.get("note") else ""))
+
     if problems:
-        _emit({"problems": problems, "host_managed": host_managed}, stdout)
+        _emit({"problems": problems, "host_managed": host_managed, "plugin_managed": plugin_managed}, stdout)
         for problem in problems:
             print(_safe(f"skill-gate audit: {problem['kind']} {problem['scope']} {problem['name']} {problem['path']}"),
                   file=stderr)
         for entry in host_managed:
             print(host_line(entry), file=stderr)
+        for entry in plugin_managed:
+            print(plugin_line(entry), file=stderr)
         return 1
     if not args.quiet:
-        _emit({"problems": [], "host_managed": host_managed}, stdout)
+        _emit({"problems": [], "host_managed": host_managed, "plugin_managed": plugin_managed}, stdout)
         print("no problems", file=stderr)
         for entry in host_managed:
             print(host_line(entry), file=stderr)
+        for entry in plugin_managed:
+            print(plugin_line(entry), file=stderr)
+    return 0
+
+
+def _cmd_try(args, rt, stdout, stderr) -> int:
+    result = gate_try(args.source, args.skill, rt, path=args.path, accept_review=args.accept_review)
+    _emit(result, stdout)
+    print(f"tried {args.skill} ({result['verdict']}) in {result['project']}", file=stderr)
+    print("note: try is not a sandbox: the skill runs with your normal permissions in that session", file=stderr)
+    print(f"skill-gate enforcement is on there: {result['settings']}", file=stderr)
+    print("start a session there:", file=stderr)
+    for line in result["start"]:
+        print(line, file=stderr)
+    print("clean up afterwards:", file=stderr)
+    print(result["cleanup"], file=stderr)
     return 0
 
 
@@ -272,6 +303,7 @@ _COMMANDS = {
     "check": _cmd_check,
     "install": _cmd_install,
     "adopt": _cmd_adopt,
+    "try": _cmd_try,
     "uninstall": _cmd_uninstall,
     "list": _cmd_list,
     "audit": _cmd_audit,
@@ -312,7 +344,7 @@ def main(argv=None, runtime_factory=None, stdout=None, stderr=None, stdin=None, 
             return 30
         return 0
 
-    if args.command in ("try", "radar"):
+    if args.command == "radar":
         print(f"skill-gate: {args.command} is not available before G4", file=stderr)
         return 30
 

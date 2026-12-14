@@ -33,11 +33,13 @@ def settings_fragment(launcher: str) -> dict:
                 "Edit(**/skill-gate.lock.json)", "Edit(**/skills-ledger.md)",
                 "Edit(~/.local/share/skill-gate/**)", "Edit(~/.cache/skill-gate/**)",
                 "Bash(npx skills add *)", "Bash(skills add *)",
+                "Edit(~/.claude/plugins/**)",  # G4f owner decisions 2 and 3
+                "Bash(claude plugin install *)", "Bash(claude plugin enable *)", "Bash(claude plugin marketplace add *)",
             ])
     return {
         "permissions": {
             "ask": ["Bash(skill-gate install *)", "Bash(skill-gate adopt *)", "Bash(skill-gate uninstall *)",
-                    "Bash(skill-gate enable *)"],
+                    "Bash(skill-gate enable *)", "Bash(skill-gate try *)"],
             "deny": deny,
         },
         "hooks": {

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shlex
 import shutil
 import stat
 from collections.abc import Callable
@@ -15,6 +16,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
+from .claude_settings import enable as settings_enable
 from .frontmatter import parse_frontmatter
 from .model import Finding, GateError, LockError, UnsafeArchiveError, validate_skill_name
 from .policy import Verdict, evaluate, override_blockers, validate_override_reason
@@ -25,7 +27,12 @@ from .source import fetch_skill, parse_source, resolve_sha
 from .state import append_ledger, load_lock, make_backup, save_lock
 from .structure import check_structure
 from .treehash import tree_hash
+from .try_project import TRY_BASE, check_try_target, discard_try_project, make_try_project
 from .unicode_check import hidden_text_problem
+
+
+# G4f owner decision 5: the launcher the trial project's hooks call (same file as cli.LAUNCHER_PATH).
+TRY_LAUNCHER = Path(__file__).resolve().parent.parent / "bin" / "skill-gate"
 
 
 class InstallRefused(GateError):
@@ -343,6 +350,13 @@ def install(source_text: str, name: str, scope: str, token: str, rt: Runtime, pr
         if result.verdict.verdict == "REVIEW" and not accept_review:
             raise InstallRefused(f"{name!r} needs review; pass --accept-review to install it")
 
+    return _install_checked(result, scope, rt, project, accept_review, reason)
+
+
+def _install_checked(result: CheckResult, scope: str, rt: Runtime, project, accept_review: bool,
+                     reason: str | None) -> dict:
+    """Install an already checked and accepted result into `project` (shared by install and try)."""
+    name = result.name
     project_path = Path(project).resolve()
     target = rt.paths.skill_dir(scope, name, project_path)
     lock_path = rt.paths.lock_file(scope, project_path)
@@ -406,6 +420,38 @@ def install(source_text: str, name: str, scope: str, token: str, rt: Runtime, pr
     append_ledger(ledger_path, installed_at, "install", name, result.source, result.sha,
                   result.verdict.verdict, rt.user, note=note)
     return entry
+
+
+def try_skill(source_text: str, name: str, rt: Runtime, path: str | None = None, accept_review: bool = False,
+              base=None) -> dict:
+    """Check a skill and install it into a new throwaway project under TRY_BASE (G4f F2).
+
+    Never installs a BLOCK and has no override; a REVIEW needs accept_review. The real project's and
+    HOME's skill folders, the user lock and the user ledger are never touched.
+    """
+    result = check(source_text, name, rt, path=path)
+    if result.verdict.verdict == "BLOCK":
+        raise InstallRefused(f"{name!r} is BLOCK; try never installs a BLOCK (no override)")
+    if result.verdict.verdict == "REVIEW" and not accept_review:
+        raise InstallRefused(f"{name!r} needs review; pass --accept-review to try it")
+    project, target = make_try_project(name, rt.paths, TRY_BASE if base is None else base)
+    try:
+        entry = _install_checked(result, "project", rt, project, accept_review, None)
+        if entry["path"] != str(target):
+            raise GateError(f"try installed into an unexpected path {entry['path']}; expected {target}")
+        check_try_target(project, Path(entry["path"]), must_exist=True)
+        # G4f owner decision 5 (Claude): the trial session gets skill-gate's hooks, ask and deny rules.
+        settings = settings_enable(project, str(TRY_LAUNCHER), rt.now().strftime("%Y%m%dT%H%M%SZ"))
+        expected_settings = project / ".claude" / "settings.json"
+        if not settings.get("changed") or settings.get("path") != str(expected_settings):
+            raise GateError(f"could not enable skill-gate enforcement in {project}; do not start a session there")
+    except BaseException:
+        discard_try_project(project)
+        raise
+    return {"project": str(project), "path": entry["path"], "verdict": entry["verdict"], "entry": entry,
+            "settings": str(expected_settings),
+            "start": [f"cd {shlex.quote(str(project))}", "claude"],
+            "cleanup": f"rm -rf {shlex.quote(str(project))}"}
 
 
 def adopt(path_text: str, rt: Runtime, project, token: str | None = None, accept_review: bool = False,
@@ -531,6 +577,9 @@ def uninstall(name: str, scope: str, rt: Runtime, project) -> dict:
         raise GateError(f"{name!r} is not in the {scope} lock; refusing to remove anything")
     if entry.get("path") != str(expected):
         raise GateError(f"lock entry path does not match the expected path {expected}; refusing to remove anything")
+    source = entry.get("source")
+    if isinstance(source, str) and source.startswith("local:"):
+        return _uninstall_adopted(name, scope, entry, expected, lock, lock_path, ledger_path, rt)
 
     if expected.exists():
         shutil.rmtree(expected)
@@ -548,6 +597,46 @@ def uninstall(name: str, scope: str, rt: Runtime, project) -> dict:
                   entry["source"], entry["sha"], entry["verdict"], rt.user,
                   note="backup restored" if restored else "")
     return {"name": name, "scope": scope, "restored_backup": restored}
+
+
+def _uninstall_adopted(name: str, scope: str, entry: dict, folder: Path, lock: dict, lock_path: Path,
+                       ledger_path: Path, rt: Runtime) -> dict:
+    """G4f F1 (Claude, owner assignment): an adopted folder is the owner's own work, so uninstall never deletes it.
+
+    The folder is moved to `<cache>/backups/<name>-<stamp>/` (same containment rules as install backups); only then
+    are the lock entry and the ledger line written. If anything fails before the move completes, the lock and the
+    ledger stay as they were. A drifted folder is moved too, never deleted; the ledger note says so. A folder that is
+    already gone leaves nothing to keep: the entry is removed with a note.
+    """
+    for value in (str(rt.paths.backups), str(folder)):
+        if any(ch in value for ch in "|\n\r"):
+            raise GateError(f"refusing to uninstall {name!r}: the ledger cannot record {value!r}; nothing was changed")
+    stamp = rt.now().strftime("%Y%m%dT%H%M%SZ")
+    moved_to = None
+    if folder.exists():
+        if folder.is_symlink() or not folder.is_dir():
+            raise GateError(f"{folder} is not a folder; refusing to uninstall {name!r}; nothing was changed")
+        drifted = tree_hash(folder) != entry.get("tree_hash")
+        _contained_dir(rt.paths.backups / f"{name}-{stamp}", rt.paths.cache)
+        try:
+            moved_to = make_backup(folder, rt.paths.backups, name, stamp)
+        except Exception as error:  # noqa: BLE001 - any failure keeps the lock entry; nothing is deleted
+            raise GateError(f"could not move {folder} to the backups folder ({type(error).__name__}: {error}); "
+                            f"the lock entry stays and nothing was deleted") from None
+        if (folder.exists() or moved_to.is_symlink()
+                or moved_to.parent.resolve() != rt.paths.backups.resolve()):
+            raise GateError(f"moving {folder} did not end inside {rt.paths.backups} (now at {moved_to}); "
+                            f"the lock entry stays")
+        note = f"moved to {moved_to}" + (" (it had drifted from the lock)" if drifted else "")
+    else:
+        note = "folder was already missing"
+
+    del lock["skills"][name]
+    save_lock(lock_path, lock)
+    append_ledger(ledger_path, rt.now().strftime("%Y-%m-%dT%H:%M:%SZ"), "uninstall", name,
+                  entry["source"], entry["sha"], entry["verdict"], rt.user, note=note)
+    return {"name": name, "scope": scope, "restored_backup": False,
+            "moved_to": str(moved_to) if moved_to is not None else None}
 
 
 def list_installed(scope: str, rt: Runtime, project) -> list[dict]:
@@ -587,7 +676,48 @@ def audit_report(scopes, rt: Runtime, project) -> dict:
                 problems.append({"kind": "missing", "scope": scope, "name": name, "path": entry["path"]})
             elif tree_hash(path) != entry["tree_hash"]:
                 problems.append({"kind": "drifted", "scope": scope, "name": name, "path": entry["path"]})
-    return {"problems": problems, "host_managed": host_managed}
+    plugin_managed: list[dict] = []
+    if "user" in scopes:
+        root = getattr(rt.paths, "plugins", None)
+        if root is None:
+            root = rt.paths.home / ".claude" / "plugins"
+        plugin_managed = _plugin_skills(Path(root))
+    return {"problems": problems, "host_managed": host_managed, "plugin_managed": plugin_managed}
+
+
+def _plugin_skills(root: Path) -> list[dict]:
+    """Plugin-provided skills under <root>/cache/<marketplace>/<plugin>/<version> (information only, G4f F4a)."""
+    entries: list[dict] = []
+    cache = root / "cache"
+
+    def subdirs(folder: Path) -> list[Path]:
+        try:
+            return sorted(child for child in folder.iterdir() if child.is_dir())
+        except OSError:
+            return []
+
+    for marketplace in subdirs(cache):
+        for plugin in subdirs(marketplace):
+            for version in subdirs(plugin):
+                skills_dir = version / "skills"
+                if not skills_dir.is_dir():
+                    continue
+                skills = sorted(child.name for child in subdirs(skills_dir) if (child / "SKILL.md").is_file())
+                if skills:
+                    entries.append({"marketplace": marketplace.name, "plugin": plugin.name, "version": version.name,
+                                    "path": str(version), "skills": skills})
+    # G4f owner decision 4 (Claude): `<root>/synced/<id>/<plugin>/skills/*/SKILL.md`, seen on the owner's machine for an
+    # organization plugin; not in the official docs, so every entry says so.
+    for sync_id in subdirs(root / "synced"):
+        for plugin in subdirs(sync_id):
+            skills_dir = plugin / "skills"
+            if not skills_dir.is_dir():
+                continue
+            skills = sorted(child.name for child in subdirs(skills_dir) if (child / "SKILL.md").is_file())
+            if skills:
+                entries.append({"marketplace": "synced", "plugin": plugin.name, "version": sync_id.name,
+                                "path": str(plugin), "skills": skills, "note": "layout not documented"})
+    return entries
 
 
 def audit(scopes, rt: Runtime, project) -> list[dict]:

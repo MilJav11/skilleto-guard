@@ -18,11 +18,13 @@ def expected_fragment(launcher=LAUNCHER):
         "Edit(**/skill-gate.lock.json)", "Edit(**/skills-ledger.md)",
         "Edit(~/.local/share/skill-gate/**)", "Edit(~/.cache/skill-gate/**)",
         "Bash(npx skills add *)", "Bash(skills add *)",
+        "Edit(~/.claude/plugins/**)",  # G4f owner decisions 2 and 3
+        "Bash(claude plugin install *)", "Bash(claude plugin enable *)", "Bash(claude plugin marketplace add *)",
     ])
     return {
         "permissions": {
             "ask": ["Bash(skill-gate install *)", "Bash(skill-gate adopt *)", "Bash(skill-gate uninstall *)",
-                    "Bash(skill-gate enable *)"],
+                    "Bash(skill-gate enable *)", "Bash(skill-gate try *)"],
             "deny": deny,
         },
         "hooks": {
@@ -172,3 +174,19 @@ class AdoptPermissionTest(TempDirTest):
         ask = json.loads(settings.read_text())["permissions"]["ask"]
         self.assertIn("Bash(skill-gate adopt *)", ask)
         self.assertEqual(ask.count("Bash(skill-gate install *)"), 1)
+
+
+class TryPermissionTest(TempDirTest):
+    """G4f F2 (owner: try goes behind the permission prompt): enabling again adds the try rule to an older settings file."""
+
+    def test_enable_adds_the_try_rule(self):
+        project = self.tmp / "proj"
+        settings = project / ".claude" / "settings.json"
+        settings.parent.mkdir(parents=True)
+        older = expected_fragment()
+        older["permissions"]["ask"] = ["Bash(skill-gate install *)", "Bash(skill-gate adopt *)",
+                                       "Bash(skill-gate uninstall *)", "Bash(skill-gate enable *)"]
+        settings.write_text(json.dumps(older, indent=2) + "\n")
+        self.assertTrue(enable(project, LAUNCHER, STAMP)["changed"])
+        ask = json.loads(settings.read_text())["permissions"]["ask"]
+        self.assertEqual(ask.count("Bash(skill-gate try *)"), 1)

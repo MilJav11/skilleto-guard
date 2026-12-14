@@ -25,7 +25,7 @@ SETTINGS_FILES = ("settings.json", "settings.local.json")
 STATE_FILES = ("skill-gate.lock.json", "skills-ledger.md")
 LAUNCHER = "skill-gate"
 FILE_TOOLS = {"Write": "file_path", "Edit": "file_path", "MultiEdit": "file_path", "NotebookEdit": "notebook_path"}
-SENSITIVE = frozenset({"install", "uninstall", "enable", "adopt"})  # adopt: G4e, registers a local folder
+SENSITIVE = frozenset({"install", "uninstall", "enable", "adopt", "try"})  # adopt: G4e; try: G4f F2 (owner: behind the prompt)
 SKILL_GATE_READS = frozenset({"check", "list", "audit", "--help", "-h"})
 SKILLS_WRITES = frozenset({"add", "a", "install", "i", "update", "upgrade", "remove", "rm", "r", "experimental_install"})
 READ_ONLY = frozenset({"ls", "cat", "head", "tail", "wc", "stat", "du", "grep", "egrep", "fgrep", "rg", "diff", "cmp",
@@ -40,7 +40,7 @@ _OP_CHARS = set("();<>|&")
 _SEPARATORS = frozenset({";", ";;", "&", "&&", "|", "||", "|&", "(", ")"})
 _SKILL_GATE_RE = re.compile(r"(?<![\w.-])skill[-_]gate(?![\w-])")
 _SKILLS_CLI_RE = re.compile(r"(?<![\w.-])skills(?:@\S*)?\s+(?:" + "|".join(sorted(SKILLS_WRITES)) + r")(?![\w-])")
-_SENSITIVE_WORD_RE = re.compile(r"(?<![\w-])(?:install|uninstall|enable|adopt)(?![\w-])")
+_SENSITIVE_WORD_RE = re.compile(r"(?<![\w-])(?:install|uninstall|enable|adopt|try)(?![\w-])")
 _DOT_DIR = r"\.(?:claude|agents|gemini|opencode|codex)"
 # Case-insensitive: on macOS `.CLAUDE/skills` is the same folder.
 _PROTECTED_TEXT = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (
@@ -48,13 +48,19 @@ _PROTECTED_TEXT = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (
     _DOT_DIR + r"/+[^\s/]*[*?\[]",  # a glob right below a tool folder (`.claude/sk*`)
     r"\.config/+opencode/+skills(?![\w-])",
     r"\.claude/+settings(?:\.local)?\.json",
+    r"\.claude/+plugins(?![\w-])",
     r"(?<![\w.-])(?:skill-gate\.lock\.json|skills-ledger\.md)",
     r"/skill-gate(?=$|[\s;&|()<>'\"])",
     r"\.local/+share/+skill-gate(?![\w-])",
     r"\.cache/+skill-gate(?![\w-])",
 ))
 _DOT_DIR_RE = re.compile(_DOT_DIR + r"(?![\w-])", re.IGNORECASE)
-_SKILLS_WORD_RE = re.compile(r"(?<![\w.-])(?:skills|settings(?:\.local)?\.json)(?![\w-])", re.IGNORECASE)
+_SKILLS_WORD_RE = re.compile(r"(?<![\w.-])(?:skills|plugins|settings(?:\.local)?\.json)(?![\w-])", re.IGNORECASE)
+# G4f owner decision 2: `claude plugin install|enable|marketplace add` brings in skills the gate never sees. Text match within
+# one command (no `;`, `&`, `|`, newline in between), also inside `sh -c '...'`; case-insensitive (macOS file systems).
+_PLUGIN_CLI_RE = re.compile(
+    r"(?<![\w.-])claude(?:-code)?(?![\w.-])[^;&|\n]*?(?<![\w-])plugins?(?![\w-])[^;&|\n]*?"
+    r"(?<![\w-])(?:install|enable|marketplace(?![\w-])[^;&|\n]*?(?<![\w-])add)(?![\w-])", re.IGNORECASE)
 _DYNAMIC = ("$(", "`", "<(", ">(")
 OVERRIDE_FLAG = "--override"
 
@@ -65,11 +71,12 @@ class HookContext:
     data: Path
     cache: Path
     project_env: str | None = None
+    plugins: Path | None = None  # G4f F4a: Claude Code's plugins root (CLAUDE_CODE_PLUGIN_CACHE_DIR or ~/.claude/plugins)
 
     @classmethod
     def from_env(cls, env) -> "HookContext":
         paths = Paths.from_env(env)  # GateError without HOME -> the hook blocks
-        return cls(paths.home, paths.data, paths.cache, env.get("CLAUDE_PROJECT_DIR") or None)
+        return cls(paths.home, paths.data, paths.cache, env.get("CLAUDE_PROJECT_DIR") or None, paths.plugins)
 
 
 def _safe(text: str) -> str:
@@ -96,6 +103,8 @@ def _protected_parts(parts: tuple[str, ...]) -> bool:
             return True
         if part == ".claude" and nxt in SETTINGS_FILES:
             return True
+        if part == ".claude" and nxt == "plugins":  # G4f owner decision 3: plugin skills load without the gate
+            return True
         if part == ".config" and nxt == "opencode" and i + 2 < len(parts) and parts[i + 2] == "skills":
             return True
     return bool(parts) and parts[-1] in STATE_FILES + (LAUNCHER,)
@@ -104,6 +113,8 @@ def _protected_parts(parts: tuple[str, ...]) -> bool:
 def _path_is_protected(path: Path, ctx: HookContext) -> bool:
     candidates = {Path(os.path.normpath(path)), Path(os.path.realpath(path))}
     roots = {ctx.data, ctx.cache, Path(os.path.realpath(ctx.data)), Path(os.path.realpath(ctx.cache))}
+    if ctx.plugins is not None:  # G4f: CLAUDE_CODE_PLUGIN_CACHE_DIR moves the plugins root
+        roots |= {ctx.plugins, Path(os.path.realpath(ctx.plugins))}
     for candidate in candidates:
         if _protected_parts(candidate.parts):
             return True
@@ -186,7 +197,7 @@ def _segment_is_read_only(argv: list[str]) -> bool:
 def _mentions_protected(command: str, ctx: HookContext) -> bool:
     if any(pattern.search(command) for pattern in _PROTECTED_TEXT):
         return True
-    if any(str(root) in command for root in (ctx.data, ctx.cache)):
+    if any(str(root) in command for root in (ctx.data, ctx.cache, ctx.plugins) if root is not None):
         return True
     return bool(_DOT_DIR_RE.search(command) and _SKILLS_WORD_RE.search(command))
 
@@ -265,7 +276,7 @@ def _bash(command, ctx: HookContext) -> dict | None:
                     return _decision("ask", f"skill-gate {tokens[1]} {OVERRIDE_FLAG} accepts a skill the gate rated BLOCK: "
                                             "the owner must approve it; the reason is recorded in the ledger and the lock.")
                 return _decision("ask", f"skill-gate {tokens[1]} changes skills or their enforcement: the owner must approve it.")
-            return _deny("Run `skill-gate install|uninstall|enable|adopt ...` as one plain command: bare `skill-gate`, no path, "
+            return _deny("Run `skill-gate install|uninstall|enable|adopt|try ...` as one plain command: bare `skill-gate`, no path, "
                          "no wrapper, no `;`, `&&`, `|`, redirect or substitution, so Claude Code asks the owner.")
 
     segments, redirects = _split(tokens) if tokens is not None else ([], [])
@@ -273,6 +284,9 @@ def _bash(command, ctx: HookContext) -> dict | None:
     # 2. The skills CLI writes skill folders without the gate.
     if (tokens is None and _SKILLS_CLI_RE.search(command)) or any(_skills_cli_write(argv) for argv in segments):
         return _deny("Installing or changing skills with the `skills` CLI bypasses skill-gate.")
+    if _PLUGIN_CLI_RE.search(command) or (tokens is not None and _PLUGIN_CLI_RE.search(" ".join(tokens))):
+        return _deny("Installing or enabling Claude Code plugins, or adding a marketplace, brings in skills that never pass "
+                     "skill-gate; only the owner does that, with /plugin or in their own shell.")
 
     # 3. Protected paths: read-only commands only.
     # The dequoted tokens too: `.cl""aude/skills` is `.claude/skills` to the shell.
@@ -281,8 +295,12 @@ def _bash(command, ctx: HookContext) -> dict | None:
                      and all(_segment_is_read_only(argv) for argv in segments)
                      and all(_redirect_is_harmless(op, target) for op, target in redirects))
         if not read_only:
-            return _deny("This command may write to a skill folder, Claude Code settings or skill-gate state; "
-                         "only read-only commands (ls, cat, grep, find without -exec/-delete, ...) may touch them.")
+            reason = ("This command may write to a skill folder, Claude Code settings or skill-gate state; "
+                      "only read-only commands (ls, cat, grep, find without -exec/-delete, ...) may touch them.")
+            if "$" in command or "`" in command:  # G4f F4c: the denial stays; say how to read instead
+                reason += (" To read, write each path out literally (no `$`, substitution or loop, e.g. the quarantine "
+                           "path from the `check` output), or use the Read tool.")
+            return _deny(reason)
     return None
 
 
@@ -307,6 +325,21 @@ def pre_tool_use(event, ctx: HookContext) -> dict | None:
     return None
 
 
+def _plugin_block(entries) -> str:
+    """G4f F4a: skills that come with Claude Code plugins. The gate never saw them; information for the owner."""
+    lines = []
+    for e in entries[:MAX_LINES]:
+        skills = [str(name) for name in (e.get("skills") or [])]
+        shown = ", ".join(skills[:10]) + (f", +{len(skills) - 10} more" if len(skills) > 10 else "")
+        note = f" ({e.get('note')})" if e.get("note") else ""  # G4f: e.g. "layout not documented"
+        lines.append(f"  {e.get('plugin')}@{e.get('marketplace')} {e.get('version')}: {shown} ({e.get('path')}){note}")
+    if len(entries) > MAX_LINES:
+        lines.append(f"  ... and {len(entries) - MAX_LINES} more")
+    body = _safe("\n".join(line.replace("\n", " ") for line in lines))
+    return (f"skill-gate: plugin skills (plugin-managed, not gate-controlled):\n{body}\n"
+            "Plugins installed with /plugin bypass skill-gate; skill-gate does not check them.")
+
+
 def _host_block(entries) -> str:
     lines = [f"  {e.get('scope')} {e.get('name')} {e.get('path')} ({e.get('entries')} entries)" for e in entries[:MAX_LINES]]
     if len(entries) > MAX_LINES:
@@ -327,9 +360,10 @@ def session_start(event, ctx: HookContext, audit_fn) -> dict | None:
         return {"systemMessage": _safe(f"skill-gate audit failed: {type(exc).__name__}: {exc}")[:2000]}
     if isinstance(report, dict):
         problems, host = list(report.get("problems") or []), list(report.get("host_managed") or [])
+        plugins = list(report.get("plugin_managed") or [])
         policy_error = report.get("policy_error")
     else:
-        problems, host, policy_error = list(report or []), [], None
+        problems, host, plugins, policy_error = list(report or []), [], [], None
     owner_parts = []
     out = {}
     if problems:
@@ -345,6 +379,8 @@ def session_start(event, ctx: HookContext, audit_fn) -> dict | None:
         out["hookSpecificOutput"] = {"hookEventName": "SessionStart", "additionalContext": claude[:9000]}
     if host:
         owner_parts.append(_host_block(host))
+    if plugins:
+        owner_parts.append(_plugin_block(plugins))
     if policy_error:
         owner_parts.append(_safe(f"skill-gate: the policy could not be loaded ({policy_error}); "
                                  "no folder is treated as host-managed.")[:1000])
@@ -373,7 +409,7 @@ def _default_audit(ctx: HookContext, policy_file: Path = POLICY_FILE):
         policy, policy_error = load_policy(policy_file), None
     except Exception as exc:  # noqa: BLE001 - fail safe: no exemptions, never crash the session
         policy, policy_error = None, f"{type(exc).__name__}: {exc}"
-    runtime = _AuditRuntime(Paths(home=ctx.home, cache=ctx.cache, data=ctx.data), policy)
+    runtime = _AuditRuntime(Paths(home=ctx.home, cache=ctx.cache, data=ctx.data, plugins=ctx.plugins), policy)
 
     def run(project):
         report = gate.audit_report(["project", "user"], runtime, project)

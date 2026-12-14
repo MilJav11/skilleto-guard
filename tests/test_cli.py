@@ -218,7 +218,7 @@ class CliTest(GateTestCase):
 
     def test_errors(self):
         self.assertEqual(self.run_cli("uninstall", "nope", "--scope", "project", "--project", str(self.project))[0], 30)
-        self.assertEqual(self.run_cli("try", "owner/repo", "--skill", "x")[0], 30)
+        # G4f F2: `try` exists now (tests/test_try.py); only radar is still unavailable.
         self.assertEqual(self.run_cli("radar")[0], 30)
 
         def broken():
@@ -365,3 +365,44 @@ class AdoptCliTest(GateTestCase):
                 with self.assertRaises(SystemExit) as caught:
                     self.run_cli("adopt", str(folder), flag, "x")
                 self.assertEqual(caught.exception.code, 2)
+
+
+class AdoptHintQuotingTest(AdoptCliTest):
+    """G4f F0: the printed adopt commands are shell-quoted, so a path with a space parses back to the same argv."""
+
+    def hint_argv(self, err):
+        import shlex
+        lines = [line for line in err.splitlines() if line.startswith("skill-gate adopt ")]
+        self.assertEqual(len(lines), 1, err)
+        return shlex.split(lines[0])
+
+    def spaced_project(self):
+        self.project = self.tmp / "my project's dir"
+        self.project.mkdir()
+
+    def test_review_hint_parses_back(self):
+        self.spaced_project()
+        folder = self.place("frontmatter-hooks")
+        code, data, err = self.run_cli("adopt", str(folder), "--project", str(self.project))
+        self.assertEqual(code, 20)
+        self.assertEqual(self.hint_argv(err), ["skill-gate", "adopt", str(folder), "--project", str(self.project),
+                                               "--token", data["token"], "--accept-review"])
+
+    def test_override_hint_parses_back(self):
+        self.spaced_project()
+        folder = self.place("clean")
+        self.scanner.report = skillspector_report([skillspector_issue("E2", "HIGH")])
+        code, data, err = self.run_cli("adopt", str(folder), "--project", str(self.project))
+        self.assertEqual(code, 20)
+        self.assertEqual(self.hint_argv(err), ["skill-gate", "adopt", str(folder), "--project", str(self.project),
+                                               "--token", data["token"], "--override", "<reason>"])
+
+
+class UninstallAdoptedCliTest(AdoptCliTest):
+    def test_uninstall_says_where_the_folder_went(self):
+        folder = self.place("clean")
+        self.run_cli("adopt", str(folder), "--project", str(self.project))
+        code, data, err = self.run_cli("uninstall", "clean", "--scope", "project", "--project", str(self.project))
+        self.assertEqual(code, 0)
+        self.assertTrue(data["moved_to"].startswith(str(self.paths.backups)))
+        self.assertIn(f"the folder was moved to {data['moved_to']} (not deleted)", err)

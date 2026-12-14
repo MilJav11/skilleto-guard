@@ -1046,3 +1046,190 @@ class AdoptTest(GateTestCase):
         with self.assertRaises(GateError):
             adopt(str(folder), self.runtime(), project)
         self.assertFalse((project / "skill-gate.lock.json").exists())
+
+
+class UninstallAdoptedTest(GateTestCase):
+    """G4f F1 (spec and code by Claude, owner assignment): uninstall of an adopted (`local:`) skill never deletes the
+    owner's folder. It is moved to `<cache>/backups/<name>-<stamp>/`, then the lock entry is removed and the ledger line
+    names the backup. If the move fails, the lock entry, the ledger and the folder stay as they were. A drifted folder is
+    moved too (note says so). A folder already gone: entry removed, note "folder was already missing". Installed
+    (non-local) skills keep today's behaviour."""
+
+    def adopted(self, fixture="clean"):
+        root = self.project / ".claude" / "skills"
+        root.mkdir(parents=True, exist_ok=True)
+        folder = materialize(fixture, root)
+        adopt(str(folder), self.runtime(), self.project)
+        return folder
+
+    def snapshot(self, folder):
+        return {p.relative_to(folder).as_posix(): p.read_bytes() for p in sorted(folder.rglob("*")) if p.is_file()}
+
+    def lock(self):
+        return load_lock(self.project / "skill-gate.lock.json")
+
+    def ledger(self):
+        return (self.project / "skills-ledger.md").read_text(encoding="utf-8")
+
+    def test_folder_is_moved_to_backups_with_identical_content(self):
+        folder = self.adopted()
+        before, digest = self.snapshot(folder), tree_hash(folder)
+        result = uninstall("clean", "project", self.runtime(), self.project)
+        backup = self.paths.backups / "clean-20261212T100000Z"
+        self.assertEqual(result, {"name": "clean", "scope": "project", "restored_backup": False, "moved_to": str(backup)})
+        self.assertFalse(folder.exists())
+        self.assertEqual(self.snapshot(backup), before)
+        self.assertEqual(tree_hash(backup), digest)
+        self.assertNotIn("clean", self.lock()["skills"])
+        last = self.ledger().strip().splitlines()[-1]
+        self.assertEqual(last, f"- 2026-12-12T10:00:00Z | uninstall | clean | local:{folder}@{digest} | PASS | by owner"
+                               f" | moved to {backup}")
+
+    def test_existing_backup_name_gets_a_suffix(self):
+        folder = self.adopted()
+        (self.paths.backups / "clean-20261212T100000Z").mkdir(parents=True)
+        result = uninstall("clean", "project", self.runtime(), self.project)
+        self.assertEqual(result["moved_to"], str(self.paths.backups / "clean-20261212T100000Z-2"))
+        self.assertFalse(folder.exists())
+
+    def test_drifted_folder_is_moved_not_deleted(self):
+        folder = self.adopted()
+        (folder / "notes.md").write_text("owner edit after adopt\n", encoding="utf-8")
+        before = self.snapshot(folder)
+        result = uninstall("clean", "project", self.runtime(), self.project)
+        self.assertEqual(self.snapshot(Path(result["moved_to"])), before)
+        self.assertTrue(self.ledger().strip().endswith(f"moved to {result['moved_to']} (it had drifted from the lock)"))
+
+    def test_move_failure_changes_nothing(self):
+        from unittest import mock
+        from skill_gate import gate
+        folder = self.adopted()
+        before, lock_before, ledger_before = self.snapshot(folder), self.lock(), self.ledger()
+        with mock.patch.object(gate, "make_backup", side_effect=OSError("disk full")):
+            with self.assertRaises(GateError) as caught:
+                uninstall("clean", "project", self.runtime(), self.project)
+        self.assertIn("nothing was deleted", str(caught.exception))
+        self.assertEqual(self.snapshot(folder), before)
+        self.assertEqual(self.lock(), lock_before)
+        self.assertEqual(self.ledger(), ledger_before)
+
+    def test_shutil_move_failure_changes_nothing(self):
+        from unittest import mock
+        folder = self.adopted()
+        before, lock_before = self.snapshot(folder), self.lock()
+        with mock.patch("shutil.move", side_effect=PermissionError("denied")):
+            with self.assertRaises(GateError):
+                uninstall("clean", "project", self.runtime(), self.project)
+        self.assertEqual(self.snapshot(folder), before)
+        self.assertEqual(self.lock(), lock_before)
+
+    def test_move_that_leaves_the_folder_behind_keeps_the_entry(self):
+        from unittest import mock
+        from skill_gate import gate
+        folder = self.adopted()
+        lock_before = self.lock()
+
+        def fake_backup(path, backups, name, stamp):  # "moves" by copying: the source is still there
+            target = Path(backups) / f"{name}-{stamp}"
+            shutil.copytree(path, target)
+            return target
+
+        with mock.patch.object(gate, "make_backup", side_effect=fake_backup):
+            with self.assertRaises(GateError):
+                uninstall("clean", "project", self.runtime(), self.project)
+        self.assertTrue(folder.exists())
+        self.assertEqual(self.lock(), lock_before)
+
+    def test_move_outside_the_backups_folder_keeps_the_entry(self):
+        from unittest import mock
+        from skill_gate import gate
+        folder = self.adopted()
+        lock_before = self.lock()
+        elsewhere = self.tmp / "elsewhere"
+
+        def fake_backup(path, backups, name, stamp):
+            elsewhere.mkdir()
+            target = elsewhere / name
+            shutil.move(str(path), str(target))
+            return target
+
+        with mock.patch.object(gate, "make_backup", side_effect=fake_backup):
+            with self.assertRaises(GateError):
+                uninstall("clean", "project", self.runtime(), self.project)
+        self.assertEqual(self.lock(), lock_before)
+
+    def test_symlinked_backups_folder_is_refused(self):
+        folder = self.adopted()
+        lock_before = self.lock()
+        victim = self.tmp / "victim"
+        victim.mkdir()
+        self.paths.cache.mkdir(parents=True, exist_ok=True)
+        if self.paths.backups.exists():
+            shutil.rmtree(self.paths.backups)
+        self.paths.backups.symlink_to(victim, target_is_directory=True)
+        with self.assertRaises(GateError):
+            uninstall("clean", "project", self.runtime(), self.project)
+        self.assertTrue(folder.exists())
+        self.assertEqual(list(victim.iterdir()), [])
+        self.assertEqual(self.lock(), lock_before)
+
+    def test_missing_folder_removes_the_entry_with_a_note(self):
+        folder = self.adopted()
+        shutil.rmtree(folder)
+        result = uninstall("clean", "project", self.runtime(), self.project)
+        self.assertIsNone(result["moved_to"])
+        self.assertNotIn("clean", self.lock()["skills"])
+        self.assertTrue(self.ledger().strip().endswith("| folder was already missing"))
+
+    def test_tampered_local_entry_path_is_still_refused(self):
+        folder = self.adopted()
+        victim = self.tmp / "victim"
+        victim.mkdir()
+        (victim / "keep.txt").write_text("x")
+        lock_file = self.project / "skill-gate.lock.json"
+        lock = json.loads(lock_file.read_text())
+        lock["skills"]["clean"]["path"] = str(victim)
+        lock_file.write_text(json.dumps(lock))
+        with self.assertRaises(GateError):
+            uninstall("clean", "project", self.runtime(), self.project)
+        self.assertTrue((victim / "keep.txt").exists())
+        self.assertTrue(folder.exists())
+
+    def test_ledger_separator_in_the_backups_path_changes_nothing(self):
+        folder = self.adopted()
+        lock_before = self.lock()
+        self.paths = Paths(home=self.paths.home, cache=self.tmp / "cache|x", data=self.paths.data)
+        with self.assertRaises(GateError) as caught:
+            uninstall("clean", "project", self.runtime(), self.project)
+        self.assertIn("ledger", str(caught.exception))
+        self.assertTrue(folder.is_dir())
+        self.assertFalse((self.tmp / "cache|x").exists())
+        self.assertEqual(self.lock(), lock_before)
+
+    def test_file_in_place_of_the_folder_is_refused(self):
+        folder = self.adopted()
+        lock_before = self.lock()
+        shutil.rmtree(folder)
+        folder.write_text("not a folder")
+        with self.assertRaises(GateError):
+            uninstall("clean", "project", self.runtime(), self.project)
+        self.assertEqual(folder.read_text(), "not a folder")
+        self.assertEqual(self.lock(), lock_before)
+
+    def test_user_scope_adopted_folder_is_moved(self):
+        root = self.paths.home / ".claude" / "skills"
+        root.mkdir(parents=True)
+        folder = materialize("clean", root)
+        adopt(str(folder), self.runtime(), self.project)
+        result = uninstall("clean", "user", self.runtime(), self.project)
+        self.assertFalse(folder.exists())
+        self.assertTrue((Path(result["moved_to"]) / "SKILL.md").exists())
+
+    def test_installed_skill_is_still_deleted(self):
+        self.publish("clean")
+        result = check("owner/repo", "clean", self.runtime())
+        install("owner/repo", "clean", "project", result.token, self.runtime(), self.project)
+        out = uninstall("clean", "project", self.runtime(), self.project)
+        self.assertEqual(out, {"name": "clean", "scope": "project", "restored_backup": False})
+        self.assertFalse((self.project / ".claude/skills/clean").exists())
+        self.assertFalse(self.paths.backups.exists() and any(self.paths.backups.iterdir()))

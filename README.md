@@ -59,8 +59,8 @@ asks only for your goal.
 
 Each run ends with a short report: the gap it found, the decision
 (`NO_INSTALL`, `REUSE_EXISTING`, `RECOMMEND`, `INSTALL_APPROVED` or `BLOCK`)
-and what was searched. Start a new session after an install so that the agent
-loads the new skill.
+and what was searched. Claude Code picks up a newly installed skill in the running
+session (run `/reload-skills` if it does not appear); other hosts may need a new session.
 
 ## How it works
 

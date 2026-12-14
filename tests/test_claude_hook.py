@@ -431,3 +431,239 @@ class AdoptHookTest(HookTestCase):
 
     def test_adopt_word_elsewhere_is_not_sensitive(self):
         self.check_all(["skill-gate check owner/adopt-tools --skill x", "skill-gate check owner/repo --skill adopted"], None)
+
+
+class TryHookTest(HookTestCase):
+    """G4f F2 (owner: `try` goes behind the permission prompt): `skill-gate try` is sensitive like install. Claude."""
+
+    def test_canonical_try_asks_the_owner(self):
+        self.check_all([
+            "skill-gate try owner/repo --skill foo",
+            "skill-gate try owner/repo --skill foo --path skills/foo --accept-review",
+            "  skill-gate try owner/repo@main --skill foo  ",
+        ], "ask")
+
+    def test_other_try_forms_are_denied(self):
+        self.check_all([
+            "./bin/skill-gate try owner/repo --skill foo",
+            "python3.12 -m skill_gate.cli try owner/repo --skill foo",
+            "sh -c 'skill-gate try owner/repo --skill foo'",
+            "skill-gate try owner/repo --skill foo && cd /tmp",
+            "skill-gate try owner/repo --skill foo; claude",
+            "skill-gate try $(cat src) --skill foo",
+            "skill-gate try owner/repo --skill $NAME",
+            "skill-gate try owner/repo --skill foo > /tmp/x",
+            "echo y | skill-gate try owner/repo --skill foo",
+        ], "deny")
+
+    def test_try_word_as_a_value_fails_closed(self):
+        # Known cost (same as `--skill adopt`): the word `try` next to skill-gate is treated as sensitive.
+        self.check_all(["skill-gate check owner/repo --skill try", "skill-gate check owner/try --skill x"], "deny")
+
+    def test_words_containing_try_are_not_sensitive(self):
+        self.check_all(["skill-gate check owner/retry-tools --skill x", "skill-gate check owner/repo --skill try-it",
+                        "skill-gate check owner/entry --skill x"], None)
+
+
+class ReadHintTest(HookTestCase):
+    """G4f F4c: a read of a protected path that uses `$` or backticks stays denied, and the reason says how to read."""
+
+    HINT = "write each path out literally"
+
+    def reason(self, command):
+        out = pre_tool_use({"tool_name": "Bash", "tool_input": {"command": command}}, self.ctx)
+        spec = out["hookSpecificOutput"]
+        self.assertEqual(spec["permissionDecision"], "deny")
+        return spec["permissionDecisionReason"]
+
+    def test_reads_with_substitution_or_variables_get_the_hint(self):
+        for command in ('cat "$(ls -d ~/.cache/skill-gate/quarantine/*)/x/SKILL.md"',
+                        "cat `echo .claude/skills/x/SKILL.md`",
+                        'for f in .claude/skills/*/SKILL.md; do cat "$f"; done',
+                        "Q=$HOME/.cache/skill-gate/quarantine; cat $Q/x/SKILL.md"):
+            with self.subTest(command=command):
+                reason = self.reason(command)
+                self.assertIn(self.HINT, reason)
+                self.assertIn("Read tool", reason)
+
+    def test_writes_without_variables_get_no_hint(self):
+        reason = self.reason("cp -r /tmp/x .claude/skills/x")
+        self.assertNotIn(self.HINT, reason)
+        self.assertIn("read-only commands", reason)
+
+    def test_plain_variable_reads_stay_allowed(self):
+        self.check_all(["cat $HOME/.claude/skills/x/SKILL.md", "ls .claude/skills"], None)
+
+
+class PluginSessionStartTest(HookTestCase):
+    """G4f F4a: plugin-provided skills are shown to the owner as information (like host-managed), never as problems
+    and never to Claude."""
+
+    PLUGIN = {"marketplace": "claude-plugins-official", "plugin": "superpowers", "version": "5.1.0",
+              "path": "/h/.claude/plugins/cache/claude-plugins-official/superpowers/5.1.0",
+              "skills": ["brainstorming", "systematic-debugging"]}
+
+    def event(self):
+        return {"hook_event_name": "SessionStart", "source": "startup", "cwd": str(self.project)}
+
+    def test_plugins_alone_go_to_the_owner_only(self):
+        out = session_start(self.event(), self.ctx,
+                            lambda project: {"problems": [], "host_managed": [], "plugin_managed": [self.PLUGIN]})
+        self.assertNotIn("hookSpecificOutput", out)
+        message = out["systemMessage"]
+        self.assertIn("plugin-managed, not gate-controlled", message)
+        self.assertIn("superpowers@claude-plugins-official 5.1.0: brainstorming, systematic-debugging", message)
+
+    def test_plugins_next_to_problems(self):
+        out = session_start(self.event(), self.ctx, lambda project: {
+            "problems": [{"kind": "untracked", "scope": "project", "name": "x", "path": "/p/x"}],
+            "host_managed": [], "plugin_managed": [self.PLUGIN]})
+        self.assertIn("untracked", out["systemMessage"])
+        self.assertIn("plugin-managed", out["systemMessage"])
+        self.assertNotIn("plugin", out["hookSpecificOutput"]["additionalContext"])
+
+    def test_hostile_names_are_sanitized_and_long_lists_cut(self):
+        hostile = dict(self.PLUGIN, plugin="evil\x1b[2J\nline", skills=[f"s{i}" for i in range(15)])
+        out = session_start(self.event(), self.ctx,
+                            lambda project: {"problems": [], "plugin_managed": [hostile] * 25})
+        message = out["systemMessage"]
+        self.assertNotIn("\x1b", message)
+        self.assertNotIn("evil?[2J\nline", message)
+        self.assertIn("+5 more", message)
+        self.assertIn("... and 5 more", message)
+        self.assertEqual(message.count("@claude-plugins-official"), 20)
+
+    def test_default_audit_passes_the_plugin_root(self):
+        ctx = HookContext.from_env({"HOME": str(self.home), "CLAUDE_CODE_PLUGIN_CACHE_DIR": str(self.tmp / "plug")})
+        seen = {}
+
+        def fake_report(scopes, runtime, project):
+            seen["plugins"] = runtime.paths.plugins
+            return {"problems": [], "host_managed": [], "plugin_managed": []}
+
+        from skill_gate import gate
+        with mock.patch.object(gate, "audit_report", side_effect=fake_report):
+            claude_hook._default_audit(ctx)(self.project)
+        self.assertEqual(seen["plugins"], self.tmp / "plug")
+
+
+class PluginCliHookTest(HookTestCase):
+    """G4f owner decision 2: `claude plugin install|enable|marketplace add` run through Bash brings in skills that never pass
+    the gate; denied like `skills add`. The owner keeps `/plugin` and their own shell. Claude."""
+
+    def test_plugin_installs_are_denied(self):
+        self.check_all([
+            "claude plugin install formatter@my-marketplace",
+            "claude plugin install formatter@my-marketplace --scope project -y",
+            "claude plugin install -s project formatter",
+            "claude plugin install deploy-helper --marketplace your-org/plugins",
+            "claude plugin enable formatter",
+            "claude plugin marketplace add your-org/your-marketplace",
+            "claude plugin marketplace add your-org/your-marketplace --scope project",
+            "claude plugin marketplace --scope project add org/m",
+            "claude plugins install x",
+            "claude --debug plugin install x",
+            "/usr/local/bin/claude plugin install x",
+            "npx @anthropic-ai/claude-code plugin install x",
+            "sh -c 'claude plugin install x'",
+            "cd /tmp && claude plugin install x",
+            "true; claude plugin enable x",
+            "cl\"\"aude plugin install x",
+            "CLAUDE plugin install x",
+            "claude plugin install 'x",
+        ], "deny")
+
+    def test_other_plugin_commands_have_no_opinion(self):
+        self.check_all([
+            "claude plugin list",
+            "claude plugin details formatter",
+            "claude plugin disable formatter",
+            "claude plugin uninstall formatter@your-org --scope project",
+            "claude plugin marketplace list",
+            "claude plugin list | grep install",
+            "claude plugin list; npm install",
+            "claude --version",
+            "npm install",
+            "echo plugin install",
+            "claude-code-guide plugin install x",
+            "claude plugin details enable-thing",
+            "claude --version; echo plugin install",
+        ], None)
+
+    def test_denial_names_the_reason(self):
+        out = pre_tool_use({"tool_name": "Bash", "tool_input": {"command": "claude plugin install x"}}, self.ctx)
+        self.assertIn("plugin", out["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_quoting_it_in_a_commit_message_fails_closed(self):
+        self.assertEqual(self.bash('git commit -m "docs: claude plugin install is denied"'), "deny")
+
+
+class PluginPathsHookTest(HookTestCase):
+    """G4f owner decision 3: Claude Code's plugins folder is protected like a skill folder (writes denied, reads allowed),
+    at `~/.claude/plugins` (any `.claude/plugins`) and at `CLAUDE_CODE_PLUGIN_CACHE_DIR`. Claude."""
+
+    def setUp(self):
+        super().setUp()
+        self.custom = self.tmp / "custom-plugins"
+        self.ctx_custom = HookContext.from_env({"HOME": str(self.home), "CLAUDE_CODE_PLUGIN_CACHE_DIR": str(self.custom)})
+
+    def write(self, path, ctx=None):
+        out = pre_tool_use({"tool_name": "Write", "tool_input": {"file_path": str(path), "content": "x"},
+                            "cwd": str(self.project)}, ctx or self.ctx)
+        return None if out is None else out["hookSpecificOutput"]["permissionDecision"]
+
+    def test_file_writes_into_plugins_are_denied(self):
+        for path in (self.home / ".claude/plugins/cache/m/p/1/skills/x/SKILL.md",
+                     self.home / ".claude/plugins/installed_plugins.json",
+                     self.project / ".claude/plugins/x/SKILL.md",
+                     self.home / ".CLAUDE/Plugins/x"):
+            with self.subTest(path=path):
+                self.assertEqual(self.write(path), "deny")
+
+    def test_custom_plugin_root_is_protected(self):
+        self.assertEqual(self.write(self.custom / "cache/m/p/1/skills/x/SKILL.md", self.ctx_custom), "deny")
+        out = pre_tool_use({"tool_name": "Bash", "tool_input": {"command": f"mkdir -p {self.custom}/cache/m"}},
+                           self.ctx_custom)
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_symlink_into_plugins_is_denied(self):
+        target = self.home / ".claude" / "plugins"
+        target.mkdir(parents=True)
+        link = self.tmp / "innocent"
+        link.symlink_to(target, target_is_directory=True)
+        self.assertEqual(self.write(link / "x.md"), "deny")
+
+    def test_bash_writes_are_denied_and_reads_allowed(self):
+        self.check_all([
+            "cp -r /tmp/x ~/.claude/plugins/cache/m/p/1/skills/",
+            "cp x $HOME/.claude/plugins/cache/",
+            "mkdir -p .claude/plugins/x",
+            "rm -rf ~/.claude/plugins/cache/m",
+            "cd ~/.claude && cp x plugins/",
+            "echo x > ~/.claude/plugins/known_marketplaces.json",
+        ], "deny")
+        self.check_all([
+            "ls ~/.claude/plugins/cache",
+            "cat ~/.claude/plugins/installed_plugins.json",
+            "find ~/.claude/plugins -name SKILL.md",
+        ], None)
+
+    def test_other_paths_are_unaffected(self):
+        self.assertIsNone(self.write(self.home / ".claude" / "plugins-notes.md"))
+        self.assertIsNone(self.write(self.project / "plugins" / "x.md"))
+
+
+class SyncedPluginBlockTest(HookTestCase):
+    PLUGIN = PluginSessionStartTest.PLUGIN
+
+    def event(self):
+        return {"hook_event_name": "SessionStart", "source": "startup", "cwd": str(self.project)}
+
+    def test_note_is_shown(self):
+        entry = dict(self.PLUGIN, marketplace="synced", note="layout not documented")
+        out = session_start(self.event(), self.ctx, lambda project: {"problems": [], "plugin_managed": [entry]})
+        self.assertIn("(layout not documented)", out["systemMessage"])
+
+    def test_no_note_without_the_key(self):
+        out = session_start(self.event(), self.ctx, lambda project: {"problems": [], "plugin_managed": [self.PLUGIN]})
+        self.assertNotIn("layout not documented", out["systemMessage"])

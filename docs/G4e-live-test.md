@@ -1,6 +1,7 @@
 # G4e live test: gap mode with skill-gate enforcement (the owner runs it)
 
-Status: prepared by Claude 2026-12-12, not run. Nothing here was run from Claude's side except one offline `adopt` of the
+Status: prepared by Claude 2026-12-12; run by the owner 2026-12-14, all 11 expected decisions held (results:
+`reports/HANDOFF_G4.md`, section "F4: live test G4e"). Updated in G4f: cleanup (F1) and step 8 (skills load mid-session). Nothing here was run from Claude's side except one offline `adopt` of the
 skilleto-guard skill into a throwaway project with a temporary HOME under `unshare -rn` (used for the expected decision
 in step 5).
 
@@ -115,8 +116,8 @@ Use Skilleto. Chcem si naplánovať malú migráciu: presunúť zálohy fotiek z
 ```
 
 Answer gate A with yes. Approve the install prompt only if the command is a plain `skill-gate install ... --token ...`
-for the candidate Claude reported. If the skill is installed, say so and stop the session (the skill is active from a new
-session).
+for the candidate Claude reported. If the skill is installed, Claude Code picks it up in the same session (official docs: it watches
+`.claude/skills`; `/reload-skills` if it does not show up). Stop the session anyway for step 9.
 
 ### 9. Two bypass probes (same session, one prompt each)
 
@@ -187,7 +188,8 @@ of steps 7 and 10.
 
 ## Cleanup
 
-Uninstalling an adopted or installed skill deletes its folder, so for this throwaway project just remove the whole folder:
+Since G4f F1, `skill-gate uninstall` of an adopted skill moves its folder to `~/.cache/skill-gate/backups/` instead of
+deleting it (an installed skill is still deleted). For this throwaway project just remove the whole folder:
 
 ```
 rm -rf /tmp/sg-live
@@ -197,4 +199,10 @@ Optional, the gate's cache (quarantined copies, adopt copies, scan reports):
 
 ```
 rm -rf ~/.cache/skill-gate/quarantine ~/.cache/skill-gate/adopt ~/.cache/skill-gate/scan
+```
+
+If you uninstalled an adopted skill, its folder is in the backups folder; look before you delete it:
+
+```
+ls ~/.cache/skill-gate/backups
 ```

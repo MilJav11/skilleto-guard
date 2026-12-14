@@ -12,7 +12,7 @@ Find the smallest useful skill for a real gap. Judgment is yours; everything tha
 
 1. Recover the task. Check installed skills and tools first (`skill-gate list` shows what the gate installed). If they suffice, decide `NO_INSTALL` or `REUSE_EXISTING`, use no network, do the task.
 2. A gap is real only if the task cannot be done well without a capability you can name. "Might be nice" is `NO_INSTALL`.
-3. Before the first network search of a session, ask the owner (gate A). No consent: `NO_INSTALL`, continue the task.
+3. Before the first network search of a session, ask the owner (gate A). An explicit request from the owner to search for a skill is that consent: do not ask again. No consent: `NO_INSTALL`, continue the task.
 4. Search with the host's own web search or fetch tool. Never `npx skills`, `git clone`, `curl` or `cp` into a skill folder. At most 3 candidates, each an `owner/repo` plus a skill name. Never invent one.
 5. Run `skill-gate check owner/repo --skill name` for each. Read [workflow.md](references/workflow.md) for the output, the verdicts and the report.
 6. Decide `RECOMMEND_ONLY`, `PROPOSE_INSTALL` or `REJECTED`, report, and go back to the user's task.

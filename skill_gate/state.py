@@ -22,6 +22,7 @@ class Paths:
     home: Path
     cache: Path
     data: Path
+    plugins: Path | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> "Paths":
@@ -33,7 +34,9 @@ class Paths:
         data_base = env.get("XDG_DATA_HOME") or ""
         cache = Path(cache_base) / "skill-gate" if cache_base else home_path / ".cache" / "skill-gate"
         data = Path(data_base) / "skill-gate" if data_base else home_path / ".local" / "share" / "skill-gate"
-        return cls(home=home_path, cache=cache, data=data)
+        plugin_cache = env.get("CLAUDE_CODE_PLUGIN_CACHE_DIR") or ""
+        plugins = Path(plugin_cache) if plugin_cache else home_path / ".claude" / "plugins"
+        return cls(home=home_path, cache=cache, data=data, plugins=plugins)
 
     def quarantine(self, sha: str, name: str) -> Path:
         validate_skill_name(name)
