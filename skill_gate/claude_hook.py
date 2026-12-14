@@ -58,9 +58,19 @@ _DOT_DIR_RE = re.compile(_DOT_DIR + r"(?![\w-])", re.IGNORECASE)
 _SKILLS_WORD_RE = re.compile(r"(?<![\w.-])(?:skills|plugins|settings(?:\.local)?\.json)(?![\w-])", re.IGNORECASE)
 # G4f owner decision 2 (+ `update`, owner 2026-12-14): `claude plugin install|enable|update|marketplace add` brings in or changes skills the gate never sees. Text match within
 # one command (no `;`, `&`, `|`, newline in between), also inside `sh -c '...'`; case-insensitive (macOS file systems).
-_PLUGIN_CLI_RE = re.compile(
-    r"(?<![\w.-])claude(?:-code)?(?![\w.-])[^;&|\n]*?(?<![\w-])plugins?(?![\w-])[^;&|\n]*?"
-    r"(?<![\w-])(?:install|enable|update|marketplace(?![\w-])[^;&|\n]*?(?<![\w-])add)(?![\w-])", re.IGNORECASE)
+# G5c (owner, 2026-12-14): the G4f pattern was `(?<![\w.-])claude(?:-code)?(?![\w.-])[^;&|\n]*?(?<![\w-])plugins?(?![\w-])
+# [^;&|\n]*?(?<![\w-])(?:install|enable|update|marketplace(?![\w-])[^;&|\n]*?(?<![\w-])add)(?![\w-])`, IGNORECASE. Its three
+# lazy gaps made it cubic (a 4 KB command took 10.5 s). Now the words are found one after the other inside each part of
+# the text between `;`, `&`, `|` and newlines; see plugin_cli(). Same strings as before (tests/test_claude_hook.py keeps
+# the old pattern as the reference); no length cap.
+_PLUGIN_CLI_WORDS = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (
+    r"(?<![\w.-])claude(?:-code)?(?![\w.-])",
+    r"(?<![\w-])plugins?(?![\w-])",
+    r"(?<![\w-])(?:install|enable|update)(?![\w-])",
+    r"(?<![\w-])marketplace(?![\w-])",
+    r"(?<![\w-])add(?![\w-])",
+))
+_PLUGIN_CLI_SEPARATOR = re.compile(r"[;&|\n]")
 _DYNAMIC = ("$(", "`", "<(", ">(")
 OVERRIDE_FLAG = "--override"
 
@@ -202,6 +212,31 @@ def _mentions_protected(command: str, ctx: HookContext) -> bool:
     return bool(_DOT_DIR_RE.search(command) and _SKILLS_WORD_RE.search(command))
 
 
+def plugin_cli(text: str) -> bool:
+    """G5c: `claude plugin install|enable|update|marketplace add` inside one part of the text (between `;`, `&`, `|`,
+    newline), in time linear in len(text). The old lazy gaps allowed any text without those characters between the words,
+    so within a part the earliest match of each word, each starting at or after the end of the one before, decides.
+    The words keep their lookarounds: searching with pos and endpos still sees the real character before pos, and a
+    separator at endpos is not one of `[\\w.-]`, so the edges behave as in the old pattern."""
+    claude, plugin, action, marketplace, add = _PLUGIN_CLI_WORDS
+    start = 0
+    while start <= len(text):
+        separator = _PLUGIN_CLI_SEPARATOR.search(text, start)
+        end = separator.start() if separator else len(text)
+        first = claude.search(text, start, end)
+        second = plugin.search(text, first.end(), end) if first else None
+        if second:
+            if action.search(text, second.end(), end):
+                return True
+            third = marketplace.search(text, second.end(), end)
+            if third and add.search(text, third.end(), end):
+                return True
+        if separator is None:
+            break
+        start = end + 1
+    return False
+
+
 def _is_skills(token: str) -> bool:
     return token == "skills" or token.startswith("skills@")
 
@@ -284,7 +319,7 @@ def _bash(command, ctx: HookContext) -> dict | None:
     # 2. The skills CLI writes skill folders without the gate.
     if (tokens is None and _SKILLS_CLI_RE.search(command)) or any(_skills_cli_write(argv) for argv in segments):
         return _deny("Installing or changing skills with the `skills` CLI bypasses skill-gate.")
-    if _PLUGIN_CLI_RE.search(command) or (tokens is not None and _PLUGIN_CLI_RE.search(" ".join(tokens))):
+    if plugin_cli(command) or (tokens is not None and plugin_cli(" ".join(tokens))):
         return _deny("Installing, enabling or updating Claude Code plugins, or adding a marketplace, brings in skills that never pass "
                      "skill-gate; only the owner does that, with /plugin or in their own shell.")
 

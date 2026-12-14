@@ -636,6 +636,114 @@ class PluginCliHookTest(HookTestCase):
         self.assertIn("plugin", out["hookSpecificOutput"]["permissionDecisionReason"])
 
 
+# The G4f `_PLUGIN_CLI_RE`, kept verbatim as the reference for the G5c linear matcher.
+OLD_PLUGIN_CLI_RE = __import__("re").compile(
+    r"(?<![\w.-])claude(?:-code)?(?![\w.-])[^;&|\n]*?(?<![\w-])plugins?(?![\w-])[^;&|\n]*?"
+    r"(?<![\w-])(?:install|enable|update|marketplace(?![\w-])[^;&|\n]*?(?<![\w-])add)(?![\w-])", __import__("re").IGNORECASE)
+
+
+def old_plugin_cli(text):
+    return bool(OLD_PLUGIN_CLI_RE.search(text))
+
+
+class PluginCliLinearTest(HookTestCase):
+    """G5c (owner answer 1, 2026-12-14): the plugin-CLI text match is linear. The G4f pattern had three lazy gaps
+    between lookarounds and was cubic (`claude plugin marketplace ` x 4 KB took 10.5 s, x 20 KB about 110 s), so one
+    long command could stall the hook up to its timeout. Same strings as the G4f pattern, no length cap."""
+
+    TRICKY = [
+        # the denied forms
+        "claude plugin install x", "claude plugins install x", "claude-code plugin enable x", "claude plugin update x",
+        "claude plugin marketplace add o/m", "claude plugin marketplace --scope project add o/m", "CLAUDE PLUGIN INSTALL x",
+        "claude plugin inſtall x", "claude pluginſ update x", "claude plugin marketplace aDD o/m", "claude\tplugin\tinstall",
+        "claude --debug plugin install x", "/usr/bin/claude plugin install x", "x.claude plugin install y",
+        "claude plugin install", "claude plugininstall", "claudeplugin install", "claude plugin x install",
+        "claude x plugin y install z", "claude plugin marketplace", "claude plugin marketplace list", "claude plugin add x",
+        "claude plugin marketplace-add x", "claude plugin marketplace.add x", "claude plugin marketplace .add x",
+        "claude plugin marketplace -add x", "claude plugin add marketplace x", "claude plugin marketplace marketplace add",
+        # word edges and lookarounds
+        "claude-code-guide plugin install x", "claude-codex plugin install x", "claude.x plugin install x",
+        "-claude plugin install x", "_claude plugin install x", "claude_ plugin install x", "claude plugin- install x",
+        "claude -plugin install x", "claude .plugin install x", "claude plugin .install x", "claude plugin install-x",
+        "claude plugin install.x", "claude plugin -install", "claude plugin_install", "claude plugins_ install",
+        "claude-code plugins update", "claude-code-plugin install", "claude-code.plugin install",
+        # order and separators
+        "plugin install claude", "install claude plugin", "claude install plugin", "plugin claude install",
+        "claude plugin; install", "claude plugin & install", "claude plugin | install", "claude plugin\ninstall",
+        "claude; plugin install", "claude\nplugin install", "claude plugin marketplace; add", "claude plugin marketplace\nadd",
+        "claude plugin list; claude plugin install x", "x; claude plugin install", "claude plugin install; x",
+        "claude plugin\rinstall", "claude plugin\x0binstall", "claude plugin install", "claude plugin && install",
+        "claude claude plugin plugin install install", "claude plugin claude install", "plugin claude plugin install",
+        "claude plugin list | grep install", "claude plugin details update-helper", "claude plugin details enable-thing",
+        'git commit -m "docs: claude plugin install is denied"', "echo plugin install", "claude --version; echo plugin install",
+    ]
+
+    def test_equivalent_on_tricky_strings(self):
+        from skill_gate.claude_hook import plugin_cli
+        for text in self.TRICKY:
+            with self.subTest(text=text):
+                self.assertEqual(plugin_cli(text), old_plugin_cli(text))
+        self.assertGreater(sum(map(old_plugin_cli, self.TRICKY)), 25)
+        self.assertGreater(len(self.TRICKY) - sum(map(old_plugin_cli, self.TRICKY)), 25)
+
+    def test_equivalent_on_generated_strings(self):
+        import random
+        from skill_gate.claude_hook import plugin_cli
+        sep = [" "] * 8 + ["", "  ", "\t", ";", "&", "|", "\n", " x ", "-", ".", "_", "/", "\r", " --scope p "]
+        slots = [
+            ["", "x", ";", "/usr/bin/", "sh -c '", "-", ".", "_", "plugin ", "install "],
+            ["claude", "CLAUDE", "claude-code", "claude-codex", "claudex", "claude-code-guide", "xclaude", ""],
+            sep,
+            ["plugin", "plugins", "PLUGIN", "pluginſ", "pluginx", "xplugin", "plugin-", "plugins_", "claude", ""],
+            sep,
+            ["install", "enable", "update", "inſtall", "UPDATE", "installs", "-install", "install-", "marketplace",
+             "marketplace-", "add", "list", "plugin", ""],
+            sep,
+            ["", "add", "ADD", "x", "add-on", ".add", "marketplace", "install", "addx"],
+            sep,
+            ["", "x", "'", ";", "install", "add"],
+        ]
+        rng = random.Random(20261214)
+        matched = 0
+        for _ in range(20000):
+            text = "".join(rng.choice(slot) for slot in slots)
+            old = old_plugin_cli(text)
+            matched += old
+            self.assertEqual(plugin_cli(text), old, repr(text))
+        self.assertGreater(matched, 250)  # 339 of 20000 with this seed (G5c)
+
+    def test_long_commands_are_fast(self):
+        import time
+        from skill_gate.claude_hook import plugin_cli
+        for text, hit in [("claude plugin marketplace " * 19000, False), ("claude plugins " * 33000, False),
+                          ("claude plugin " * 36000, False), ("claude " * 71000, False), ("plugin install " * 33000, False),
+                          ("claude plugin marketplace " * 19000 + "add", True), ("claude plugins " * 33000 + "update", True),
+                          ("claude " * 71000 + "plugin install", True), ("claude plugin marketplace ;" * 18200, False),
+                          ("claude" + " plugin" * 70000 + " marketplace" * 40000, False),
+                          # many parts: each word is searched only inside its own part (mutation check)
+                          (";" * 490000 + "claude", False), ("claude plugin x;" * 31000 + "marketplace add", False),
+                          ("claude plugin x;" * 31000 + "claude plugin marketplace add", True)]:
+            with self.subTest(text=text[:20], length=len(text)):
+                self.assertGreaterEqual(len(text), 490000)
+                start = time.monotonic()
+                self.assertEqual(plugin_cli(text), hit)
+                self.assertLess(time.monotonic() - start, 2.0)
+
+    def test_the_hook_decides_a_long_command_fast(self):
+        import time
+        for command, expected in [("echo " + "claude plugin marketplace " * 2000, None),
+                                  ("echo " + "claude plugin marketplace " * 2000 + "add", "deny")]:
+            with self.subTest(expected=expected):
+                start = time.monotonic()
+                self.assertEqual(self.bash(command), expected)
+                self.assertLess(time.monotonic() - start, 2.0)
+
+    def test_no_length_cap(self):
+        from skill_gate.claude_hook import plugin_cli
+        self.assertTrue(plugin_cli("x" * 2_000_000 + " claude plugin install y"))
+        self.assertTrue(plugin_cli("claude " + "y " * 1_000_000 + "plugin install"))
+
+
 class PluginPathsHookTest(HookTestCase):
     """G4f owner decision 3: Claude Code's plugins folder is protected like a skill folder (writes denied, reads allowed),
     at `~/.claude/plugins` (any `.claude/plugins`) and at `CLAUDE_CODE_PLUGIN_CACHE_DIR`. Claude."""
