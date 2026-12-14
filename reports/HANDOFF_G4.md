@@ -713,7 +713,7 @@ rate-limit text in docs.github.com at spec time; record URLs and quotes in DESIG
   4 repos x 3 calls = 12 calls per run (unauthenticated core limit 60/hour).
 
 **What it reports.**
-- (a) New skills: skill folders in those repos whose folder name or frontmatter-free name is not installed. "Installed"
+- (a) New skills: skill folders in those repos whose folder name is not the name of an installed skill. "Installed"
   = lock entries of both scopes (name and `skill_name`) plus every folder in the skill roots of both scopes (same set as
   the E3 guard), plus entries in `radar/seen.json`. Order: repo order in `sources.json`, then path. At most `max_picks`.
 - (b) Updates: lock entries (both scopes, not `local:`) whose source is one of the listed repos and whose recorded `sha`
@@ -742,3 +742,120 @@ whether `radar/seen.json` is written automatically (default: yes); DESIGN sectio
 GitHub doc evidence).
 
 Then stop.
+
+## Status after F3 (2026-12-14, not committed; waiting for the owner's OK)
+
+`skill-gate radar` as designed in "Task F3" above. No change to the hook, `policy.py`, `model.py` or the override logic (`RadarHookTest`
+proves the hook has no opinion on `skill-gate radar`; denying `./bin/skill-gate ...` for every command is an old rule, unchanged).
+
+- F3a (M run g4f-f3a-a, no fix): `realio.github_api_get` (host fixed, HTTPS, no redirects, 8 MB cap, 30 s, no credentials, no env read),
+  `radar.load_config`, `load_seen`, `save_seen`. `radar/sources.json` created with the owner's example.
+- F3b (M run g4f-f3b-a, one Claude fix): `discover`, `installed_names`, `select`. The review found 2 bugs the tests did not cover
+  (a 200 with `Retry-After` kept calling; a rate-reserve header on a non-200 was dropped). Tests first, then Claude restructured
+  `discover()` (about 100 lines moved around one new rule: `call()` sets the stop reason itself). That is over the "about 30 lines"
+  review-fix limit in CLAUDE.md; the behavioural change is about 15 lines. Owner accepted it on 2026-12-14 as a ONE-TIME exception
+  (two untested bugs, a real fix of about 15 lines); it does not change the 30-line rule.
+- F3c-1 (M run g4f-f3c1-a, no fix): `untrusted`, `read_description`, `render_digest`, `run_radar`. F3c-2 (M run g4f-f3c2-a, no fix): CLI.
+- Executor runs: 4 (f3a, f3b, f3c1, f3c2), all exit 0 and all passed their tests on the first run. 3 of 4 passed review without a Claude fix
+  (f3b needed the fix above).
+- Tests: 676 OK, 3 skipped (was 587); real scanner 3/3 under `unshare -rn`. New: `tests/test_radar_api.py`, `test_radar_discover.py`,
+  `test_radar_run.py`, `RadarHookTest`. Removed two "radar not available" assertions (they would have started a real run).
+- Mutation checks: 80 mutations over realio, config/seen, discover, select, installed names, digest, run and CLI: 77 caught, 3 equivalent
+  (`ELOOP` next to `O_EXCL`; the `st_size` check behind the 64 KiB read cap; `source.ref` behind the exact `owner/repo` comparison). 5 of the
+  caught ones only after a new test (branch `-x` and `/x`, folder part with an invalid character, 3-group cap (2 mutations), `--sou` abbreviation).
+  Not mutation-tested: `sha.lower()` on the commit sha (GitHub sends lowercase).
+- Offline run of the real CLI under `unshare -rn` with a temp HOME: DNS failure -> "network error", digest written, exit 30.
+- Never run: a real request to api.github.com (the tests use a fake fetcher). The API version header is `2022-11-28` (documented in the
+  getting-started examples; the endpoint pages say `2026-03-10`; not verified which GitHub accepts today).
+
+Deviations from the F3 text (for the owner):
+1. Candidate text goes into one-line Markdown code spans (not backslash escaping): stronger, nothing inside can become a link, HTML, heading or autolink.
+2. A skill at the repo root (`SKILL.md` without folder) is not offered: `check` selects `*/<name>/SKILL.md`, so it could not be fetched. Counted as "paths skipped".
+3. A truncated tree reports the repo as incomplete and lists NO new skills from it (updates still work: they only need the commit sha).
+4. The commit endpoint is called as `commits/heads/<default_branch>` (the form the docs name); the docs do not say a bare branch name works.
+5. Seen: key (repo, name); a skill whose check failed or was not checked is not marked seen; updates are never marked seen.
+6. Digest file never overwritten: second run the same day writes `radar-YYYY-MM-DD-2.md`.
+7. Exit code 30 when no repository could be read (digest still written); 0 otherwise, also when the run stopped early (the digest says so).
+
+Open for the owner (recommended default):
+- `radar/seen.json` and `reports/radar-*.md` are untracked output. Default: add both to `.gitignore`.
+- DESIGN section 6 text below. Default: apply.
+- The installed copy `~/.local/share/skill-gate` is older than the checkout (no radar). Run radar from the checkout `bin/skill-gate`, or update the install.
+
+### Proposed DESIGN section 6 (not applied; owner approves)
+
+- Input `radar/sources.json` (owner-maintained, validated before any network call; invalid or missing file -> exit 30):
+  `version` 1, `repos` (1-20 canonical `owner/repo`, no duplicates), `max_picks` 1-5 (default 5), `budget` {`max_api_calls` 1-50 (20), `max_checks` 1-10 (5)}.
+- Network: only the documented GitHub REST API, unauthenticated, host `api.github.com`, HTTPS, no redirects, 8 MB cap, no token read. Per repo:
+  `GET /repos/{owner}/{repo}` (`default_branch`), `GET /repos/{owner}/{repo}/commits/heads/{branch}` (`sha`, `commit.tree.sha`;
+  docs: "The commit reference. Can be a commit SHA, branch name (`heads/BRANCH_NAME`), or tag name (`tags/TAG_NAME`)."),
+  `GET /repos/{owner}/{repo}/git/trees/{tree_sha}?recursive=1` (docs: "The limit for the tree array is 100,000 entries with a maximum size of 7 MB
+  when using the recursive parameter."; `truncated: true` means the list is incomplete and the repo is reported as such).
+  Rate limits (docs, rate-limits page): "The primary rate limit for unauthenticated requests is 60 requests per hour." and "If you exceed your primary rate limit,
+  you will receive a `403` or `429` response"; skill-gate stops at once on 403, 429 or `Retry-After`, stops when `x-ratelimit-remaining` reaches 5, never retries.
+  Headers: `Accept: application/vnd.github+json`, `X-GitHub-Api-Version`, `User-Agent: skill-gate` ("All API requests must include a valid `User-Agent` header").
+  Sources of the quotes: docs.github.com/en/rest/{repos/repos,commits/commits,git/trees,using-the-rest-api/rate-limits-for-the-rest-api,using-the-rest-api/getting-started-with-the-rest-api},
+  fetched by a research subagent; I did not open the pages myself. The endpoint pages do not state that unauthenticated calls work; the rate-limit page does.
+- Reports: (a) new skills in the listed repos whose name is neither installed (both locks, both skill roots, frontmatter names too) nor in `radar/seen.json`, at most `max_picks`;
+  (b) updates: lock entries of a listed repo whose recorded sha differs from the repo's current commit. Updates are checked first, then new picks, each with
+  `skill-gate check owner/repo@<sha> --skill <n> --path <folder>` (max `max_checks`; the rest is listed as not checked).
+- Output `reports/radar-YYYY-MM-DD.md` (never overwritten): one card per checked skill (verdict, top 3 finding groups, the author's description marked as a claim, why listed,
+  exact commands: PASS/REVIEW -> `check`, `try`, `install ... --token ...`; BLOCK -> `check` only, no token). All repo-supplied text is in one-line code spans.
+  Plus repositories and budget sections. Shown new picks go to `radar/seen.json`. Radar never installs and writes only the report, `seen.json` and the cache.
+
+## F3 closed (2026-12-14): owner answers
+
+F3 approved. Real radar run on 2026-12-14 worked end to end: 12 of 20 API calls, 4 repos ok, 5 checks, digest written (the
+`X-GitHub-Api-Version: 2022-11-28` header was accepted by GitHub). Deviations 1-7 accepted; the `discover()` rewrite accepted as a one-time exception
+(recorded above). `.gitignore` for `radar/seen.json` and `reports/radar-*.md`: yes (done). DESIGN section 6 text: applied.
+Also decided: deny `claude plugin update` via Bash like `install` (done below), apply the pending G4f DESIGN texts (done below).
+Commits: "Add skill radar for trusted repos (F3)", then the G4f follow-ups, then this record with the G4g task.
+
+Commits after F3: `13334ff` "Add skill radar for trusted repos (F3)", `f6a1964` "Deny claude plugin update and apply the pending G4f DESIGN
+texts" (hook rule 2 + `permissions.deny` for `claude plugin update`, same regex pattern; known fail-closed cost as for `install`: a commit message
+quoting `claude plugin update` is denied; `claude plugin marketplace update` is also denied because `update` follows `plugin ... marketplace`; no
+mutation run for this one rule: the tests were red before the one-token change). Tests: 677 OK, 3 skipped.
+
+## Task G4g (owner, 2026-12-14; NOT implemented, only recorded)
+
+Usual rules: spec and failing tests first; `claude_hook.py`, `policy.py`, `model.py`, `scanner_map.py`, `scanner_pin.py`, `unicode_check.py`,
+`try_project.py` are Claude-only; other modules through `tool/executor.sh`; mutation-check every decision; commit only after the owner's OK; no push.
+
+**G1. Radar selection: round-robin across repos** (spec + tests by Claude, `radar.py::select` by Mistral).
+- Observed: the first real run picked 5 skills, all from `anthropics/skills`, in alphabetical order (picks fill from the first repo until `max_picks`).
+- Change: build the pick list by taking one unseen, not installed skill from each repo in `sources.json` order, then the second from each repo, and so on,
+  until `max_picks` (a repo with fewer candidates simply drops out of the rotation). Order inside a repo stays by folder path.
+- Later runs show the next picks instead of repeating: `radar/seen.json` already records shown picks (checked ones only; a pick that was not
+  checked because `max_checks` was spent is NOT marked seen, so it comes back first). Verify with a test that two consecutive runs over the same
+  fake repos return disjoint picks until the candidates run out, and that `max_checks < max_picks` does not make unchecked picks disappear.
+- Tests: 4 repos with 3 skills each and `max_picks` 5 (expect repo1[0], repo2[0], repo3[0], repo4[0], repo1[1]); one repo with a single skill; a repo
+  with an error or truncated tree drops out; duplicate names across repos (first in rotation wins); seen filtering inside the rotation; updates are unaffected.
+- Open question for the owner (default): is it fine that an unchecked pick is retried first next time (default yes).
+
+**G2. Calibration round 2 of skill-gate's OWN rules** (analysis and proposals only: NO change to a rule, `policy/default.json`, a floor, `scanner_map.py`
+or the override logic without the owner's OK; the report goes to `reports/G4g-rules-calibration.md`).
+- Trigger: the radar run of 2026-12-14 blocked two official Anthropic skills for reasons the owner cannot override (own rules `rule.*` and `structure.*`
+  are not overridable, `policy.py::_overridable` accepts scanner issues and the hidden-text rule only):
+  - `canvas-design` (`anthropics/skills`, `skills/canvas-design`): `structure.total_too_large` (5.5 MB against a limit of 5 MB), 55 structure findings
+    (likely font files treated as binaries), plus `scanner.error` with a `referenced_uninspected` reason.
+  - `claude-api` (`anthropics/skills`, `skills/claude-api`): `rule.exfiltration` CRITICAL x21 (scripts that read the API key from the environment and call
+    the API, which is the skill's stated purpose) and `rule.pipe_to_shell` CRITICAL x3 in `.md` documentation, one of them in a sentence that warns against it.
+- Work:
+  1. Add both skills to the calibration set (`~/tools/skill-gate-calibration/<date>-g4g/`, same offline procedure as G4d: archives in `dl/`, a NEW
+     `XDG_CACHE_HOME`, `unshare -rn`; network only through `skill-gate check`; raw data is untrusted, never executed; store captured reports only if the
+     licences allow). Re-run the earlier 11 skills as a regression baseline.
+  2. Analyse EVERY finding group of both skills: rule, file, line, what exactly triggers it (quote the matched text as data), whether it is a true red flag,
+     and what the rule's author intended (read `rules.py`, `structure.py`, `policy/default.json` and the DESIGN text). List the files behind the 55 structure findings
+     (name, size, type) and the `referenced_uninspected` paths.
+  3. Propose, per case, one of: stays CRITICAL and never overridable; becomes HIGH and overridable; becomes REVIEW; or "scanner reason added to the R1
+     allowlist". Owner's starting position:
+     - stay CRITICAL, never overridable: pipe-to-shell in executable scripts, symlink escape, executable binaries, archives, unpinned source;
+     - context dependent (candidates for HIGH overridable or REVIEW): passive assets such as fonts and images (size and "binary" findings),
+       documentation-only matches (a `.md` file, a sentence that warns against the pattern), an environment credential sent to a fixed host.
+  4. For every proposal state the detection logic it needs (e.g. file extension AND magic bytes for passive assets, markdown versus script context,
+     a fixed-host allowlist and how it is pinned), the new false-negative risk it opens (what an attacker gains), the tests and mutation checks it needs, which
+     modules it touches (`rules.py`, `structure.py`: Mistral; `policy.py`: Claude-only) and what DESIGN text changes. Say plainly where a proposal weakens
+     a gate. A BLOCK on a trusted skill that no proposal makes overridable goes to the owner as an explicit question.
+  5. Report format: a table skill x finding group x file:line x rule x current verdict x proposed treatment, then the proposals, then the verdicts after
+     the proposals as a what-if (computed by hand or by a throwaway script on a COPY; the repo's rules stay unchanged).
+- Then stop at the G4g checkpoint with the report and the owner questions (each with a recommended default).
