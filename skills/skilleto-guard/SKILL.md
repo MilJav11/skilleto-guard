@@ -1,6 +1,6 @@
 ---
 name: skilleto-guard
-description: Safe way to get a new skill into an agent. Use when the user says "Use Skilleto" or a real capability gap might be filled by an existing skill. Default is no install. Every install goes through the skill-gate CLI and the owner's approval. Routine tasks need no skill search.
+description: Safe way to get a new skill into an agent. Use when the user says "Use skill-gate" or a real capability gap might be filled by an existing skill. Default is no install. Every install goes through the skill-gate CLI and the owner's approval. Routine tasks need no skill search.
 license: MIT
 ---
 

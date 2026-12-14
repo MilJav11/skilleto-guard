@@ -96,7 +96,7 @@ mkdir -p ~/my-project/.claude/skills && cp -r ~/tools/skilleto-guard/skills/skil
 skill-gate adopt ~/my-project/.claude/skills/skilleto-guard --project ~/my-project
 ```
 
-Spusti príkaz `adopt`, ktorý sa vypíše, s `--token ... --accept-review`. Potom povedz agentovi *„Use Skilleto“*.
+Spusti príkaz `adopt`, ktorý sa vypíše, s `--token ... --accept-review`. Potom povedz agentovi *„Use skill-gate“*.
 
 ## Ako to funguje
 
@@ -226,6 +226,11 @@ skill-gate zastaví nehody a naivné útoky. Nie je to bezpečnostná hranica.
 - **Bytecode cache Pythonu v runtime sa nekontroluje.** Beh skill-gate zapisuje `__pycache__/` vedľa svojich modulov
   v `~/.local/share/skill-gate/`. Manifest inštalácie pokrýva iba súbory `.py`, takže `SKILL_GATE_UPDATE=check` by
   podstrčený `.pyc` nezbadal. So zapnutým vynucovaním hook agentovi zápisy do toho priečinka zakáže.
+- **Pôvodný Skilleto v tom istom projekte.** Ak je pôvodný skill `skilleto` nainštalovaný v projekte so zapnutým
+  vynucovaním skill-gate, hook zakáže jeho inštalácie (`npx skills add`) aj jeho uninstall (mazanie súborov v
+  priečinkoch so skillmi) a skilly, ktoré nainštaloval inak, `audit` ukáže ako nesledované. Tento skill reaguje na
+  „Use skill-gate“, takže nezdieľa spúšťač Skilleta. Rieši to navrhnutá voliteľná integrácia, v ktorej Skilleto
+  robí `check`, `install` a `uninstall` cez skill-gate, ak je nainštalovaný; v Skilleto zatiaľ nie je.
 - **Len Linux, macOS a WSL.** Vyžaduje sa Python 3.12. Samotný skill-gate používa iba štandardnú knižnicu.
 
 ## Kalibrácia

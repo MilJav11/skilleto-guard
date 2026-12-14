@@ -92,7 +92,7 @@ mkdir -p ~/my-project/.claude/skills && cp -r ~/tools/skilleto-guard/skills/skil
 skill-gate adopt ~/my-project/.claude/skills/skilleto-guard --project ~/my-project
 ```
 
-Run the `adopt` command that this prints, with `--token ... --accept-review`. Then say *"Use Skilleto"* to the agent.
+Run the `adopt` command that this prints, with `--token ... --accept-review`. Then say *"Use skill-gate"* to the agent.
 
 ## How it works
 
@@ -223,6 +223,12 @@ skill-gate stops accidents and naive attacks. It is not a security boundary.
   modules in `~/.local/share/skill-gate/`. The install manifest covers the `.py` files only, so
   `SKILL_GATE_UPDATE=check` would not notice a planted `.pyc`. With enforcement on, the hook denies an agent's writes
   to that folder.
+- **Upstream Skilleto in the same project.** If the original `skilleto` skill is installed in a project where
+  skill-gate enforcement is on, its installs (`npx skills add`) and its uninstall (removing files in skill folders)
+  are denied by the hook, and skills it installed elsewhere show up in `audit` as untracked. This skill answers to
+  "Use skill-gate", so it does not share Skilleto's own trigger. A proposed optional integration, in which
+  Skilleto runs `check`, `install` and `uninstall` through skill-gate when it is installed, would address this; it is
+  not in Skilleto today.
 - **Linux, macOS and WSL only.** Python 3.12 is required. skill-gate itself uses only the standard library.
 
 ## Calibration

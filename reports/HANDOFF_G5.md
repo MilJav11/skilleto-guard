@@ -512,8 +512,8 @@ candidate would need more lookups (the owner's OK).
 What a rename touches (counted with `git grep` on 2026-12-14; the command and runtime names `skill-gate` stay):
 - `install.sh` line 27 `repo="MilJav11/skilleto-guard"` and the error text at line 114;
 - the `origin` remote, and the README clone and release URLs (both READMEs, the tag in the clone command);
-- `skills/skilleto-guard/` (folder) and `name: skilleto-guard`, the heading `# Skilleto Guard`, and the trigger "Use Skilleto"
-  in the SKILL.md `description` (the trigger can stay as upstream's words);
+- `skills/skilleto-guard/` (folder) and `name: skilleto-guard`, and the heading `# Skilleto Guard` (the trigger in the SKILL.md
+  `description` is "Use skill-gate" since the owner's fix of 2026-12-14);
 - tests: `tests/test_repo_layout.py` (the exact folder name), `tests/test_skill_text.py` (paths);
 - `tool/executor.sh` line 39 (`skilleto-guard-executor` log folder), `CLAUDE.md` (3 mentions);
 - DESIGN: title, section 3 layout, section 11 "Name" row;
@@ -910,9 +910,10 @@ Tests at this point: **848 OK, 3 skipped**.
    `.agents/skills/` with `rm`, `cp` or `mv` is denied by the hook (protected paths, read-only commands only).
 3. **`audit` reports Skilleto's installs.** A skill installed by the Skills CLI outside the gate shows up in
    `skill-gate audit` as untracked. Upstream's `skills-lock.json` and our `skill-gate.lock.json` do not clash.
-4. **Both skills answer "Use Skilleto".** Our SKILL.md description keeps upstream's trigger "Use Skilleto". If both skills
-   are installed, both match. The names differ (`skilleto` and `skilleto-guard`), so our name-collision guard does not
-   fire.
+4. **Shared trigger: fixed.** Our SKILL.md description used upstream's trigger "Use Skilleto", so with both skills
+   installed both matched (the names differ, so our name-collision guard does not fire). Since the owner's fix of
+   2026-12-14 our trigger is "Use skill-gate"; `tests/test_skill_text.py` keeps the old one out of the skill and the
+   READMEs. Both READMEs describe conflicts 1 to 3 under Limits.
 5. **Not conflicts.** Upstream's ledgers and config under `.skilleto/` and `~/.skilleto/` are not protected by our hook.
    Reading skills.sh audits is a network read. Upstream's own install command for Skilleto
    (`npx skills add ... -g`) is the owner's to run in their own shell; our hook denies it inside an agent session.
@@ -944,8 +945,15 @@ The repository URL is a placeholder until the repo is public. Nothing is opened 
 > PASS, REVIEW or BLOCK. It installs only with a token bound to that exact tree. In Claude Code, hooks and permission
 > rules make it the only path into skill folders, so `npx skills add` is denied there.
 >
-> In a project that uses both, Skilleto's install step (`npx skills add`) and its uninstall are therefore blocked, even
-> after the user approved them.
+> In a project that uses both, with skill-gate's hooks on:
+>
+> - Skilleto's install step (`npx skills add`) is denied, even after the user approved it;
+> - its uninstall and restore from backup (removing or copying files in `.claude/skills/` or `.agents/skills/`) are
+>   denied;
+> - skills it installed outside the gate show up in `skill-gate audit` as untracked.
+>
+> The fork no longer uses Skilleto's trigger "Use Skilleto"; its own skill answers to "Use skill-gate", so the two
+> skills do not compete for the same request.
 
 **Proposal**
 
@@ -959,6 +967,9 @@ The repository URL is a placeholder until the repo is public. Nothing is opened 
 >      `skill-gate install ... --scope project --token <token from check>`.
 >   3. Uninstall uses `skill-gate uninstall <name> --scope project`. Listing uses `skill-gate list`.
 > - If `skill-gate` is not installed, behaviour is unchanged.
+>
+> This removes the three conflicts above: every write to a skill folder goes through `skill-gate`, which the hooks
+> allow after the user's approval, and the gate's lock records the install.
 >
 > Effect on safeguards: none is relaxed.
 > - Skilleto's own review, its `audit_fail` handling and its consent gate stay as they are.

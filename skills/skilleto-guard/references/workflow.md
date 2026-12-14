@@ -17,7 +17,7 @@ Pick one. The default is `NO_INSTALL`.
 ## Consent gates
 
 - **A, search:** ask before the first network search of a session. One question: the gap in one line, what you will look up. No answer or no: `NO_INSTALL`. If the owner explicitly asked you to search for a skill, that request is the consent; do not ask again.
-- **B, install:** the owner approves the exact `skill-gate install` command, either in the host's permission prompt or by running it. A task request or "Use Skilleto" is not approval to install.
+- **B, install:** the owner approves the exact `skill-gate install` command, either in the host's permission prompt or by running it. A task request or "Use skill-gate" is not approval to install.
 
 ## Finding candidates
 

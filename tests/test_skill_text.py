@@ -188,3 +188,21 @@ class G4fWordingTest(unittest.TestCase):
 
     def test_plugin_limit_is_stated(self):
         self.assertIn("Skills that come with host plugins never pass the gate", self.workflow)
+
+
+class TriggerTest(unittest.TestCase):
+    """Owner, 2026-12-14 (before publishing): the skill's trigger is "Use skill-gate", so it never shares upstream
+    Skilleto's trigger "Use Skilleto" when both skills sit in one project."""
+
+    def test_the_description_names_the_new_trigger(self):
+        description = parse_frontmatter(SKILL.read_text(encoding="utf-8"))["description"]
+        self.assertIn('"Use skill-gate"', description)
+
+    def test_the_old_trigger_is_gone_from_the_skill_and_the_readmes(self):
+        for path in (SKILL, WORKFLOW, REPO / "README.md", REPO / "README.sk.md"):
+            with self.subTest(path=path.name):
+                self.assertNotIn("use skilleto", path.read_text(encoding="utf-8").lower())
+
+    def test_the_readmes_use_the_new_trigger(self):
+        self.assertIn('*"Use skill-gate"*', (REPO / "README.md").read_text(encoding="utf-8"))
+        self.assertIn("*„Use skill-gate“*", (REPO / "README.sk.md").read_text(encoding="utf-8"))
