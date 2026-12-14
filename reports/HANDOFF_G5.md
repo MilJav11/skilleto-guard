@@ -457,7 +457,7 @@ README language), this section. Both READMEs are proposals until the owner appro
 **LICENSE (B3).** Line 3 `Copyright (c) 2026 sgtkingo` and the MIT text are unchanged. Added below it:
 `Copyright (c) 2026 MilJav11 (skilleto-guard fork)`. The exact wording is the owner's to confirm.
 
-**What was run (checked, not assumed).** In a temporary HOME under `/tmp/claude-1000/...`:
+**What was run (checked, not assumed).** In a temporary HOME:
 - `install.sh` with `SKILL_GATE_SOURCE=<checkout>`: installs the runtime, links `skill-gate` (also: without a pinned release the
   script refuses to download, as designed).
 - `skill-gate enable claude-code --project <dir>` and `--dry-run`, `list`, `audit`: work as the README says.
@@ -664,7 +664,8 @@ section (proposals).
 **Pre-release grep of the tracked tree.**
 - No email, no `/home/denta`, no keys and no `.env` files.
 - Personal name: `Miloš` in DESIGN line 3, and the ledger user `milos` in `tests/test_state.py`.
-- Local paths: `/tmp/claude-1000/...` once in this file, and `~/tools/skill-gate-calibration` in 5 docs and reports.
+- Local paths: one session scratch path in the G5b section of this file (replaced after the owner's answer 5), and
+  `~/tools/skill-gate-calibration` in 5 docs and reports.
 - Everything on these two lists is the owner's call (open question 5).
 - All 31 fork commits (`upstream/main..HEAD`) use `181402334+MilJav11@users.noreply.github.com` as author and committer.
 
@@ -794,7 +795,7 @@ before the run. Network only with the owner's go.
 5. **Personal and local data in published docs** (the grep above).
    - **Default:** keep `Miloš` (the owner's name as the project owner) and keep the `~/tools/...` paths. They are
      generic and contain no user name.
-   - Replace the `/tmp/claude-1000/...` in the G5b section of this file with "a temporary HOME".
+   - Replace the session scratch path in the G5b section of this file with "a temporary HOME".
 6. **Release step order.** The plan says public, then merge. I propose merge and tag while the repo is private, then
    public, then the release. That way the public `main` never shows the old upstream state, and codeload works for R6.
    - **Default:** R1 to R7 as listed above.
