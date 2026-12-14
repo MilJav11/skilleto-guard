@@ -49,7 +49,8 @@ skilleto-guard/
   skill_gate/claude_hook.py         Claude Code adapter: PreToolUse guard + SessionStart audit, run as `skill-gate hook claude-code <event>`
   skill_gate/claude_settings.py     settings fragment; `skill-gate enable claude-code` merges it into .claude/settings.json
                                     (`--dry-run` prints it; no template file is kept)
-  radar/sources.json                owner's list of trusted repos (radar/seen.json: picks already shown, not tracked)
+  radar/sources.json                default list of trusted repos; install.sh copies it to ~/.config/skill-gate/radar/
+                                    (user-editable, never replaced)
   tests/fixtures/                   inert test skills (see section 9)
   tests/                            unittest (stdlib), no network by default
   install.sh                        WSL/Linux/macOS only in v0.1 (no install.ps1)
@@ -191,9 +192,9 @@ SKILL.md and `skill-gate` work there, but host enforcement (hooks, permission pr
 
 ## 6. Radar mode
 
-Runs manually in v0.1 (`skill-gate radar`); a weekly scheduled run is the owner's decision later. Radar never installs and writes only the digest, `radar/seen.json` and the cache.
+Runs manually in v0.1 (`skill-gate radar`); a weekly scheduled run is the owner's decision later. Radar never installs and writes only the digest, `seen.json` (both in `~/.config/skill-gate/radar/`, or `$XDG_CONFIG_HOME/skill-gate/radar/`) and the cache.
 
-- Input `radar/sources.json` (owner-maintained, validated before any network call; an invalid or missing file is exit 30): `version` 1, `repos` (1-20 canonical `owner/repo`, no duplicates), `max_picks` 1-5 (default 5), `budget` {`max_api_calls` 1-50 (default 20), `max_checks` 1-10 (default 5)}.
+- Input `~/.config/skill-gate/radar/sources.json` (installed by `install.sh`, never replaced; `--sources` overrides; owner-maintained, validated before any network call; an invalid or missing file is exit 30): `version` 1, `repos` (1-20 canonical `owner/repo`, no duplicates), `max_picks` 1-5 (default 5), `budget` {`max_api_calls` 1-50 (default 20), `max_checks` 1-10 (default 5)}.
 - Network: only the documented GitHub REST API, unauthenticated, host `api.github.com`, HTTPS, no redirects, 8 MB cap, no token read. Per repo:
   - `GET /repos/{owner}/{repo}` for `default_branch`;
   - `GET /repos/{owner}/{repo}/commits/heads/{branch}` for `sha` and `commit.tree.sha`. Docs: "The commit reference. Can be a commit SHA, branch name (`heads/BRANCH_NAME`), or tag name (`tags/TAG_NAME`).";
@@ -201,15 +202,15 @@ Runs manually in v0.1 (`skill-gate radar`); a weekly scheduled run is the owner'
   - Rate limits. Docs: "The primary rate limit for unauthenticated requests is 60 requests per hour." and "If you exceed your primary rate limit, you will receive a `403` or `429` response". skill-gate stops at once on 403, 429 or `Retry-After`, stops when `x-ratelimit-remaining` reaches 5, and never retries. Every call, failed ones too, counts against `max_api_calls`.
   - Headers: `Accept: application/vnd.github+json`, `X-GitHub-Api-Version: 2022-11-28`, `User-Agent: skill-gate` (docs: "All API requests must include a valid `User-Agent` header").
   - Sources: docs.github.com/en/rest/{repos/repos, commits/commits, git/trees, using-the-rest-api/rate-limits-for-the-rest-api, using-the-rest-api/getting-started-with-the-rest-api}, read on 2026-12-14. The endpoint pages do not say unauthenticated calls work; the rate-limit page does. A real run on 2026-12-14 confirmed it (12 calls, the version header was accepted).
-- Reports: (a) new skills in the listed repos whose name is neither installed (both locks, both skill roots, frontmatter names too) nor in `radar/seen.json`, at most `max_picks`, taken round-robin across the listed repos (one per repo per round, repos in `sources.json` order, folders in path order inside a repo; a skipped candidate does not cost its repo the turn; G4g, owner 2026-12-14); (b) updates: lock entries of a listed repo whose recorded SHA differs from the repo's current commit. Updates are checked first, then new picks, each with `skill-gate check owner/repo@<sha> --skill <name> --path <folder>` (at most `max_checks`; the rest is listed as not checked). A `SKILL.md` at the repo root is not offered (`check` cannot fetch it).
-- Output `reports/radar-YYYY-MM-DD.md` (never overwritten; a second run the same day writes `-2`). One card per checked skill:
+- Reports: (a) new skills in the listed repos whose name is neither installed (both locks, both skill roots, frontmatter names too) nor in `seen.json` (in that folder; `--seen` overrides), at most `max_picks`, taken round-robin across the listed repos (one per repo per round, repos in `sources.json` order, folders in path order inside a repo; a skipped candidate does not cost its repo the turn; G4g, owner 2026-12-14); (b) updates: lock entries of a listed repo whose recorded SHA differs from the repo's current commit. Updates are checked first, then new picks, each with `skill-gate check owner/repo@<sha> --skill <name> --path <folder>` (at most `max_checks`; the rest is listed as not checked). A `SKILL.md` at the repo root is not offered (`check` cannot fetch it).
+- Output `~/.config/skill-gate/radar/radar-YYYY-MM-DD.md` (`--out-dir` overrides; never overwritten; a second run the same day writes `-2`). One card per checked skill:
   - name, `owner/repo@<full sha>`, repo folder;
   - verdict badge PASS / REVIEW / BLOCK (or CHECK FAILED) and the top 3 grouped findings;
   - the skill's own description, marked "Author's claim (not verified)";
   - why it is listed (new in a listed repo, or the repo moved on since install);
   - the exact commands: PASS and REVIEW get `check`, `try` and `install ... --token ...` (`--accept-review` for REVIEW); BLOCK gets `check` only, no token.
   - All text that comes from a repo is untrusted and appears only inside one-line code spans (no links, HTML or headings from it, control characters stripped, length-capped).
-  - The digest also has repository and budget sections (API calls, rate limit left, checks used, why it stopped early). Shown new picks go to `radar/seen.json`; a check that failed or was not run does not.
+  - The digest also has repository and budget sections (API calls, rate limit left, checks used, why it stopped early). Shown new picks go to `seen.json`; a check that failed or was not run does not.
 - Exit codes: 0 (also when the run stopped early; the digest says so), 30 for an invalid config or when no repository could be read (the digest is still written).
 
 ## 7. Judgment layer (SKILL.md + workflow.md)
