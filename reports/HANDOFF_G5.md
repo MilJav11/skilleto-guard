@@ -812,3 +812,168 @@ before the run. Network only with the owner's go.
 
    The mixed files are staged with patches through `git apply --cached`, and the suite runs on each index snapshot
    before its commit, as in G5a.
+
+## G5c owner answers (2026-12-14) and the follow-up commits
+
+G5c approved. Commits on `agent/20261212-093927`, not pushed. Before each commit, the full suite ran on the exact index
+content (`git checkout-index` into a scratch folder, temporary HOME).
+
+The four G5c commits:
+- `a14fc26` 1b: 820 OK.
+- `3e5fa9a` 1c: 838 OK.
+- `fe68899` 1d: 838 OK.
+- `e0d085b` release preparation: 840 OK.
+
+The fixes from the owner's answers, each in its own commit:
+1. `d90f7d6`: the plugin-CLI match in the hook is linear (`plugin_cli()`), 845 OK.
+   - Same method as 1b. The old pattern is kept verbatim in `tests/test_claude_hook.py` as the reference.
+   - Equivalence on 74 hand-written strings and 20,000 generated ones (339 match). Lines of 490 KB, including many `;`
+     parts, run in under 2 s. The hook decides a 52 KB command in under 2 s. No length cap.
+   - Red run on HEAD: an ImportError, and the hook test was killed at 60 s.
+   - Mutation check: `~/tools/skill-gate-calibration/2026-12-14-g5c/mutations/p1.json` and `p2.json`, 23 mutants, 18
+     killed. The 5 survivors are equivalent:
+     - searching the next word from the start instead of the end of the previous one (P10, P11, P12: no word can start
+       inside the one before);
+     - `<` in the loop bound, which only skips an empty last part;
+     - no `break`, because the loop ends anyway.
+   - Two timing cases with many parts were added after two mutants survived: a missing endpos for `claude` and for
+     `marketplace` (both quadratic). Both mutants are now killed.
+2. `f92675c`: repositories over 50 MB are listed in the README Limits (EN and SK).
+3. `3d875f4`: `__pycache__` in the runtime is listed in the README Limits (EN and SK).
+4. `d335b57`: `tool/executor.sh` now refuses `install.sh`. The exit-5 pattern, the prompt and the header comment were
+   changed. New test `tests/test_executor_allowlist.py` (3 tests) runs the script's two grep patterns with `grep -E`;
+   it fails on the old script. CLAUDE.md is unchanged, and it now matches the script.
+5. `5cdf2bb`: the scratch path in the G5b section was replaced.
+6. Release order: merge and tag in the private repo, then make it public, then the release (R1 to R7 above).
+7. `b81fb08`: DESIGN sections 3 and 6 carry the radar wording as proposed: 848 OK.
+8. `origin` has no tags, so the tag stays `v0.1.0`. The release notes must say that the upstream project has its own
+   version line (v0.7.0 today). Proposed text for R5:
+
+   ```
+   First release of skilleto-guard, a fork of sgtkingo/Skilleto. Its versions are its own: Skilleto has its own
+   version line (v0.7.0 today). Download install.sh and SHA256SUMS, check the checksum, read the script, then run it.
+   See the README (Install, Limits).
+   ```
+
+Tests at this point: **848 OK, 3 skipped**.
+
+## Upstream comparison (read-only, 2026-12-14)
+
+**Method.**
+- `upstream/main` is `64c0af9` (v0.7.0), as fetched by the owner. The fork point is `ca452de`; 8 upstream commits
+  since then.
+- Upstream files were read as text only. Nothing was run.
+- Read: `CONTRIBUTING.md`, `SECURITY.md`, `.github/ISSUE_TEMPLATE/*`, `skills/skilleto/SKILL.md`, and
+  `references/{provisioning,history,discovery,security-policy}.md`, plus the diff stat of `ca452de..upstream/main`.
+
+**What upstream added since the fork:**
+- **0.5.0, install history and uninstall.**
+  - Two append-only JSONL ledgers: `<project>/.skilleto/history.jsonl` and `~/.skilleto/history.jsonl`.
+  - Ledgers are treated as untrusted data.
+  - Uninstall removes only what the history attributes to Skilleto, after approval of the exact paths and a backup in
+    `<project>/.skilleto/backups/`.
+- **0.6.0, skills.sh registry audits.** Read from `https://skills.sh/api/v1/skills/audit/<owner>%2F<repo>/<skill>`, with a
+  user setting `audit_fail: block|review` (default `block`) in `~/.skilleto/config.json`.
+- **0.7.0, parallel subagent review.** Areas and candidates are reviewed by subagents; the decision stays with the main
+  agent.
+- **Project files.** `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, three issue forms (bug, feature or host,
+  wrong decision) and a PR template.
+- **Install.** Still through `npx skills add <source> --skill <name> -a <host>`, pinned to a full reviewed commit when the
+  CLI supports it. Project scope only.
+- **Tests.** Still mainly paid `claude -p` and `codex` sessions (`tests/run_*_suite.py`), plus Python case files. Never
+  run here.
+
+**Overlaps.** Both projects share:
+- the same judgment core (DESIGN section 7 came from it): no install by default, reuse first, untrusted fetched content,
+  consent before install;
+- full-commit pinning;
+- backups before overwrite;
+- a record of installs: upstream's JSONL history, our lock and `skills-ledger.md`;
+- uninstall of only what the tool installed.
+
+**Differences:**
+
+| Topic | Skilleto v0.7.0 | skilleto-guard v0.1 |
+|---|---|---|
+| Enforcement | Markdown only; it states that "Markdown cannot enforce sandboxing" | `skill-gate` CLI, Claude Code hooks and permission rules |
+| Install path | `npx skills add`, canonical files in `.agents/skills/` linked from host paths | `skill-gate install` copies a quarantined, hashed tree into `.claude/skills/<name>` |
+| Scanning | the agent's own review, plus skills.sh audits | own rules plus SkillSpector (pinned), deterministic verdict |
+| skills.sh audits | implemented (0.6.0) | DESIGN 4.1 step 5 only: optional, not implemented in v0.1 |
+| Decision codes | `NO_INSTALL`, `REUSE_EXISTING`, `RECOMMEND`, `INSTALL_APPROVED`, `BLOCK` | `NO_INSTALL`, `REUSE_EXISTING`, `RECOMMEND_ONLY`, `PROPOSE_INSTALL`, `REJECTED`; `BLOCK` is the gate verdict |
+| Scope | project only | project or user |
+| Hosts | Claude Code and Codex (skill text) | the CLI anywhere; enforcement only in Claude Code |
+
+**Conflicts with skill-gate (when both are in one project with enforcement on):**
+1. **Installing through Skilleto is blocked.** Upstream's install step is `npx skills add ...`. The skill-gate hook and
+   `permissions.deny` deny `npx skills add` and `skills add|install|update|remove` (DESIGN 5).
+2. **Upstream's uninstall and restore are blocked.** Removing or restoring files under `.claude/skills/` or
+   `.agents/skills/` with `rm`, `cp` or `mv` is denied by the hook (protected paths, read-only commands only).
+3. **`audit` reports Skilleto's installs.** A skill installed by the Skills CLI outside the gate shows up in
+   `skill-gate audit` as untracked. Upstream's `skills-lock.json` and our `skill-gate.lock.json` do not clash.
+4. **Both skills answer "Use Skilleto".** Our SKILL.md description keeps upstream's trigger "Use Skilleto". If both skills
+   are installed, both match. The names differ (`skilleto` and `skilleto-guard`), so our name-collision guard does not
+   fire.
+5. **Not conflicts.** Upstream's ledgers and config under `.skilleto/` and `~/.skilleto/` are not protected by our hook.
+   Reading skills.sh audits is a network read. Upstream's own install command for Skilleto
+   (`npx skills add ... -g`) is the owner's to run in their own shell; our hook denies it inside an agent session.
+
+These conflicts are what the integration below would remove: with skill-gate present, Skilleto would install and
+uninstall through `skill-gate`, which the hook asks the owner about instead of denying.
+
+## Draft issue for sgtkingo/Skilleto (not opened)
+
+Form: "Feature or host request" (`.github/ISSUE_TEMPLATE/feature_request.yml`). Its fields are Problem (required),
+Proposal (required) and the Contribution checkbox. The text follows CONTRIBUTING:
+- the issue comes before any larger work;
+- nothing is added to `skills/skilleto/` except Markdown;
+- no safeguard is weakened;
+- it offers the version bump and a scenario in `tests/scenarios.md`.
+
+The repository URL is a placeholder until the repo is public. Nothing is opened before the owner says go.
+
+**Title:** `[Feature] Optional: install and uninstall through skill-gate when it is installed`
+
+**Problem**
+
+> Skilleto's judgment layer (no install by default, reuse first, fetched skills as untrusted data, consent before
+> install) is the starting point of a fork I built: skilleto-guard, <https://github.com/MilJav11/skilleto-guard>
+> (placeholder, still private). Thank you for the idea and for allowing the fork under MIT.
+>
+> The fork adds `skill-gate`, a small standard-library Python CLI. For each skill it pins the full commit, quarantines
+> the files, runs deterministic rules and a pinned static scanner (NVIDIA SkillSpector), and gives a verdict of
+> PASS, REVIEW or BLOCK. It installs only with a token bound to that exact tree. In Claude Code, hooks and permission
+> rules make it the only path into skill folders, so `npx skills add` is denied there.
+>
+> In a project that uses both, Skilleto's install step (`npx skills add`) and its uninstall are therefore blocked, even
+> after the user approved them.
+
+**Proposal**
+
+> An optional branch in `references/provisioning.md` and `references/history.md`. It is Markdown only, with no script,
+> MCP server or dependency in `skills/skilleto/`.
+>
+> - If `skill-gate` is on PATH (`command -v skill-gate`), Skilleto uses it for the reviewed candidate:
+>   1. `skill-gate check <owner/repo>@<full commit> --skill <name> [--path <folder>]`. Skilleto reads the JSON verdict
+>      and findings as more evidence for its own review.
+>   2. After the user's explicit consent, which Skilleto asks for exactly as today:
+>      `skill-gate install ... --scope project --token <token from check>`.
+>   3. Uninstall uses `skill-gate uninstall <name> --scope project`. Listing uses `skill-gate list`.
+> - If `skill-gate` is not installed, behaviour is unchanged.
+>
+> Effect on safeguards: none is relaxed.
+> - Skilleto's own review, its `audit_fail` handling and its consent gate stay as they are.
+> - The stricter result wins: a gate BLOCK is a Skilleto `BLOCK`, and a Skilleto `BLOCK` is never installed through the
+>   gate.
+> - Skilleto's history entry can still be written from the install result.
+>
+> Token use: one short paragraph in each of the two reference files, read only when provisioning.
+>
+> I would bump `metadata.version` (minor) and add a scenario to `tests/scenarios.md`. Happy to adjust the approach first.
+
+**Contribution:** `[x] I would like to work on this myself`. The owner decides whether to tick it.
+
+Notes for the owner, not part of the issue:
+- The text gives no install instructions for skill-gate. It links the repository only.
+- A pull request follows only after the maintainer agrees on the approach (CONTRIBUTING: "Open an issue before larger
+  work").
+- Security reports would go through his `SECURITY.md`, not an issue. This proposal is not a security report.
