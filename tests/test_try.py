@@ -233,7 +233,3 @@ class TryCliTest(TryTestCase):
     def test_errors_exit_30(self):
         code, data, err = self.run_cli("try", "not a source", "--skill", "clean")
         self.assertEqual((code, data), (30, None))
-
-    def test_radar_is_still_not_available(self):
-        code, _, err = self.run_cli("radar")
-        self.assertEqual(code, 30)

@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "repos": ["anthropics/skills", "obra/superpowers", "mattpocock/skills", "vercel-labs/agent-skills"],
+  "max_picks": 5,
+  "budget": {"max_api_calls": 20, "max_checks": 5}
+}

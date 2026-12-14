@@ -2,7 +2,7 @@
 
 JSON goes to stdout, a short human summary to stderr. Exit codes:
 check 0/10/20 (PASS/REVIEW/BLOCK), install 0/20/30, uninstall and list 0/30,
-audit 0/1/30, usage errors 2 (argparse SystemExit is not caught).
+audit 0/1/30, radar 0/30, usage errors 2 (argparse SystemExit is not caught).
 """
 
 from __future__ import annotations
@@ -29,9 +29,11 @@ from .gate import list_installed, uninstall as gate_uninstall
 from .gate import try_skill as gate_try
 from .model import GateError
 from .policy import load_policy
+from .radar import run_radar
 from .state import Paths
 
 POLICY_FILE = Path(__file__).resolve().parent.parent / "policy" / "default.json"
+REPO_ROOT = Path(__file__).resolve().parent.parent
 LAUNCHER_PATH = Path(__file__).resolve().parent.parent / "bin" / "skill-gate"
 
 _EXIT_BY_VERDICT = {"PASS": 0, "REVIEW": 10, "BLOCK": 20}
@@ -116,7 +118,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--path", default=None)
     p.add_argument("--accept-review", action="store_true")
 
-    sub.add_parser("radar", help="skill radar digest (not available before G4)")
+    p = sub.add_parser("radar", allow_abbrev=False,
+                       help="digest of new or updated skills in the repos listed in radar/sources.json (never installs)")
+    p.add_argument("--sources", default=str(REPO_ROOT / "radar" / "sources.json"))
+    p.add_argument("--seen", default=str(REPO_ROOT / "radar" / "seen.json"))
+    p.add_argument("--out-dir", default=str(REPO_ROOT / "reports"))
+    p.add_argument("--project", default=".")
 
     p = sub.add_parser("enable", help="enable host enforcement (hooks and permission rules) in a project")
     p.add_argument("tool", choices=("claude-code",))
@@ -299,8 +306,46 @@ def _cmd_try(args, rt, stdout, stderr) -> int:
     return 0
 
 
+def _cmd_radar(args, rt, stdout, stderr) -> int:
+    digest_path, result = run_radar(rt, realio.github_api_get, args.project, args.sources, args.seen, args.out_dir)
+    cards = result.cards
+    new = sum(1 for card in cards if card.candidate.kind == "new")
+    updates = sum(1 for card in cards if card.candidate.kind == "update")
+    unchecked = len(result.unchecked)
+    discovery = result.discovery
+    config = result.config
+    _emit({
+        "digest": str(digest_path),
+        "day": result.day,
+        "cards": len(cards),
+        "new": new,
+        "updates": updates,
+        "unchecked": unchecked,
+        "api_calls": discovery.api_calls,
+        "max_api_calls": config.max_api_calls,
+        "checks": result.checks_used,
+        "max_checks": config.max_checks,
+        "rate_remaining": discovery.rate_remaining,
+        "stop_reason": discovery.stop_reason,
+        "repos_ok": result.repos_ok,
+    }, stdout)
+    print(f"radar digest: {digest_path}", file=stderr)
+    print(f"cards: {len(cards)} ({new} new, {updates} updates); not checked: {unchecked}", file=stderr)
+    print(f"API calls: {discovery.api_calls} of {config.max_api_calls}; "
+          f"checks: {result.checks_used} of {config.max_checks}", file=stderr)
+    if discovery.stop_reason:
+        print(f"stopped early: {discovery.stop_reason}", file=stderr)
+    for card in cards:
+        label = "CHECK FAILED" if card.result is None else card.result.verdict.verdict
+        print(f"{label} {card.candidate.name} ({card.candidate.kind})", file=stderr)
+    if result.repos_ok == 0:
+        print("no repository could be read", file=stderr)
+    return 30 if result.repos_ok == 0 else 0
+
+
 _COMMANDS = {
     "check": _cmd_check,
+    "radar": _cmd_radar,
     "install": _cmd_install,
     "adopt": _cmd_adopt,
     "try": _cmd_try,
@@ -343,10 +388,6 @@ def main(argv=None, runtime_factory=None, stdout=None, stderr=None, stdin=None, 
             print(f"skill-gate: {error}", file=stderr)
             return 30
         return 0
-
-    if args.command == "radar":
-        print(f"skill-gate: {args.command} is not available before G4", file=stderr)
-        return 30
 
     factory = runtime_factory or default_runtime
     try:

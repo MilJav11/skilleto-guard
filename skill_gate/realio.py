@@ -10,12 +10,85 @@ import os
 import subprocess
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
 
 from .model import SourceError
 
 _GITHUB_PREFIX = "https://github.com/"
 _CODELOAD_PREFIX = "https://codeload.github.com/"
 _CHUNK = 64 * 1024
+
+GITHUB_API_PREFIX = "https://api.github.com/"
+GITHUB_API_VERSION = "2022-11-28"
+API_MAX_BYTES = 8 * 1024 * 1024
+API_TIMEOUT = 30
+
+
+@dataclass(frozen=True)
+class ApiResponse:
+    status: int
+    headers: dict[str, str]
+    body: bytes
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect: a 3xx must surface to the caller as an HTTPError."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_API_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def _api_open(request, timeout):
+    """The only place a connection is opened; tests replace this seam."""
+    return _API_OPENER.open(request, timeout=timeout)
+
+
+def _lower_headers(headers) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for name, value in headers.items():
+        result[name.lower()] = value
+    return result
+
+
+def _read_capped(response, max_bytes: int, url: str) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = response.read(_CHUNK)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise SourceError(f"response exceeds the {max_bytes}-byte limit: {url}")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def github_api_get(url: str, max_bytes: int = API_MAX_BYTES) -> ApiResponse:
+    """GET a GitHub API URL without credentials and without following redirects.
+
+    HTTP error statuses (403, 404, 429, 3xx, ...) are returned, not raised.
+    """
+    if not isinstance(url, str) or not url.startswith(GITHUB_API_PREFIX):
+        raise SourceError(f"only GitHub API URLs are allowed: {url!r}")
+    request = urllib.request.Request(url, method="GET", headers={
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": GITHUB_API_VERSION,
+        "User-Agent": "skill-gate",
+    })
+    try:
+        response = _api_open(request, API_TIMEOUT)
+    except urllib.error.HTTPError as error:
+        body = _read_capped(error, max_bytes, url)
+        return ApiResponse(error.code, _lower_headers(error.headers), body)
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        raise SourceError(f"cannot fetch {url}: {error}") from None
+    with response:
+        body = _read_capped(response, max_bytes, url)
+        return ApiResponse(response.status, _lower_headers(response.headers), body)
 
 
 def _ls_remote_env() -> dict:

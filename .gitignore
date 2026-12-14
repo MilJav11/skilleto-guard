@@ -1,2 +1,4 @@
 .test-lab/
 __pycache__/
+radar/seen.json
+reports/radar-*.md

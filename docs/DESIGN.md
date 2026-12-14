@@ -172,15 +172,26 @@ SKILL.md and `skill-gate` work there, but host enforcement (hooks, permission pr
 
 ## 6. Radar mode
 
-- Input `radar/interests.json`: topics (e.g. flutter, nextjs, testing, slovak translation, token saving, code review), excluded topics, `max_picks` (default 5), network budget (max queries, max fetches per run).
-- Steps: query the registry per topic (`npx skills find <topic>` or the skills.sh JSON data) → drop skills already in the lock or in `radar/seen.json` → fetch top candidates into quarantine and run checks 1–5 → write `reports/radar-YYYY-MM-DD.md`.
-- One card per pick:
-  - name, source@SHA, install count if available (labelled "popularity, not safety");
-  - what it does, taken from its own description and marked as the author's claim;
-  - why it matches the owner's topics (one line);
-  - verdict badge PASS / REVIEW / BLOCK and the top 3 grouped findings;
-  - the exact `skill-gate try` command.
-- Runs manually in v0.1. A weekly scheduled run is the owner's decision later.
+Runs manually in v0.1 (`skill-gate radar`); a weekly scheduled run is the owner's decision later. Radar never installs and writes only the digest, `radar/seen.json` and the cache.
+
+- Input `radar/sources.json` (owner-maintained, validated before any network call; an invalid or missing file is exit 30): `version` 1, `repos` (1-20 canonical `owner/repo`, no duplicates), `max_picks` 1-5 (default 5), `budget` {`max_api_calls` 1-50 (default 20), `max_checks` 1-10 (default 5)}.
+- Network: only the documented GitHub REST API, unauthenticated, host `api.github.com`, HTTPS, no redirects, 8 MB cap, no token read. Per repo:
+  - `GET /repos/{owner}/{repo}` for `default_branch`;
+  - `GET /repos/{owner}/{repo}/commits/heads/{branch}` for `sha` and `commit.tree.sha`. Docs: "The commit reference. Can be a commit SHA, branch name (`heads/BRANCH_NAME`), or tag name (`tags/TAG_NAME`).";
+  - `GET /repos/{owner}/{repo}/git/trees/{tree_sha}?recursive=1`. Docs: "The limit for the tree array is 100,000 entries with a maximum size of 7 MB when using the recursive parameter."; `truncated: true` means the list is incomplete, the repo is reported as incomplete and no new skills are listed from it.
+  - Rate limits. Docs: "The primary rate limit for unauthenticated requests is 60 requests per hour." and "If you exceed your primary rate limit, you will receive a `403` or `429` response". skill-gate stops at once on 403, 429 or `Retry-After`, stops when `x-ratelimit-remaining` reaches 5, and never retries. Every call, failed ones too, counts against `max_api_calls`.
+  - Headers: `Accept: application/vnd.github+json`, `X-GitHub-Api-Version: 2022-11-28`, `User-Agent: skill-gate` (docs: "All API requests must include a valid `User-Agent` header").
+  - Sources: docs.github.com/en/rest/{repos/repos, commits/commits, git/trees, using-the-rest-api/rate-limits-for-the-rest-api, using-the-rest-api/getting-started-with-the-rest-api}, read on 2026-12-14. The endpoint pages do not say unauthenticated calls work; the rate-limit page does. A real run on 2026-12-14 confirmed it (12 calls, the version header was accepted).
+- Reports: (a) new skills in the listed repos whose name is neither installed (both locks, both skill roots, frontmatter names too) nor in `radar/seen.json`, at most `max_picks`; (b) updates: lock entries of a listed repo whose recorded SHA differs from the repo's current commit. Updates are checked first, then new picks, each with `skill-gate check owner/repo@<sha> --skill <name> --path <folder>` (at most `max_checks`; the rest is listed as not checked). A `SKILL.md` at the repo root is not offered (`check` cannot fetch it).
+- Output `reports/radar-YYYY-MM-DD.md` (never overwritten; a second run the same day writes `-2`). One card per checked skill:
+  - name, `owner/repo@<full sha>`, repo folder;
+  - verdict badge PASS / REVIEW / BLOCK (or CHECK FAILED) and the top 3 grouped findings;
+  - the skill's own description, marked "Author's claim (not verified)";
+  - why it is listed (new in a listed repo, or the repo moved on since install);
+  - the exact commands: PASS and REVIEW get `check`, `try` and `install ... --token ...` (`--accept-review` for REVIEW); BLOCK gets `check` only, no token.
+  - All text that comes from a repo is untrusted and appears only inside one-line code spans (no links, HTML or headings from it, control characters stripped, length-capped).
+  - The digest also has repository and budget sections (API calls, rate limit left, checks used, why it stopped early). Shown new picks go to `radar/seen.json`; a check that failed or was not run does not.
+- Exit codes: 0 (also when the run stopped early; the digest says so), 30 for an invalid config or when no repository could be read (the digest is still written).
 
 ## 7. Judgment layer (SKILL.md + workflow.md)
 

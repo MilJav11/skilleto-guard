@@ -218,8 +218,7 @@ class CliTest(GateTestCase):
 
     def test_errors(self):
         self.assertEqual(self.run_cli("uninstall", "nope", "--scope", "project", "--project", str(self.project))[0], 30)
-        # G4f F2: `try` exists now (tests/test_try.py); only radar is still unavailable.
-        self.assertEqual(self.run_cli("radar")[0], 30)
+        # G4f: `try` (tests/test_try.py) and `radar` (tests/test_radar_run.py) exist now.
 
         def broken():
             raise PolicyError("invalid policy: test")

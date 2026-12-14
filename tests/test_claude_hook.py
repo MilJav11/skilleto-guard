@@ -465,6 +465,25 @@ class TryHookTest(HookTestCase):
                         "skill-gate check owner/entry --skill x"], None)
 
 
+class RadarHookTest(HookTestCase):
+    """G4f F3 (owner: radar is not behind the permission prompt): `skill-gate radar` is neither sensitive nor special; the hook has
+    no opinion. It writes only reports/, radar/seen.json and the cache, and never a skill folder. Claude."""
+
+    def test_radar_commands_have_no_opinion(self):
+        self.check_all([
+            "skill-gate radar",
+            "skill-gate radar --sources radar/sources.json --out-dir reports",
+            "skill-gate radar --project .",
+        ], None)
+
+    def test_the_launcher_path_form_is_denied_for_radar_as_for_every_other_command(self):
+        # Pre-existing rule (not changed by F3): only the plain `skill-gate` form is understood.
+        self.check_all(["./bin/skill-gate radar", "./bin/skill-gate list"], "deny")
+
+    def test_radar_pointed_at_a_skill_folder_is_still_stopped_by_the_path_rules(self):
+        self.check_all(["skill-gate radar --out-dir .claude/skills/x"], "deny")
+
+
 class ReadHintTest(HookTestCase):
     """G4f F4c: a read of a protected path that uses `$` or backticks stays denied, and the reason says how to read."""
 

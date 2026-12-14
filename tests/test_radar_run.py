@@ -1,0 +1,477 @@
+"""G4f F3c: radar digest rendering, escaping, the run (budgets, order, seen) and the CLI. Spec and tests by Claude.
+
+Real `gate.check` with the fake download and FakeScanner of tests/test_gate.py; a fake GitHub API (tests/test_radar_discover.py).
+No test touches the network.
+"""
+
+import io
+import json
+import re
+import shlex
+from unittest import mock
+
+from skill_gate import cli, realio
+from skill_gate.gate import make_token
+from skill_gate.model import GateError, SourceError
+from skill_gate.radar import load_seen, read_description, run_radar, save_seen, untrusted
+from skill_gate.state import save_lock
+from tests.helpers import SHA, SHA2, materialize, repo_tarball, skill_md, skillspector_issue, skillspector_report, write_tree
+from tests.test_gate import GateTestCase
+from tests.test_radar_discover import OLD, FakeGithub, reply
+
+DAY = "2026-12-12"        # tests.helpers.fixed_now()
+ALLOWED_HEADING = re.compile(r"^(# skill-gate radar \d{4}-\d{2}-\d{2}|## (Updates|New skills|Not checked|Repositories|Budget)"
+                             r"|### \d+\. `[a-z0-9-]+` - (PASS|REVIEW|BLOCK|CHECK FAILED))( .*)?$")
+CODE_SPAN = re.compile(r"`[^`\n]*`")
+
+
+class UntrustedTest(GateTestCase):
+    def test_result_is_one_code_span_on_one_line(self):
+        hostile = [
+            "[click](http://evil.example/x) <img src=x onerror=alert(1)> `tick` **bold**",
+            "line one\nline two\r\n# Heading\n- list\n```\nfence\n```",
+            "\x1b[31mred\x1b[0m \x07bell \x00nul ‮RTL‬ ​zero \U000e0041tag private  nbsp\ttab",
+            "https://evil.example/path www.evil.example @someone",
+            "",
+            " \n\t ",
+        ]
+        for text in hostile:
+            with self.subTest(text=text):
+                out = untrusted(text, 200)
+                self.assertRegex(out, r"^`[^`\n]*`$")
+                inner = out[1:-1]
+                self.assertTrue(all(ch.isprintable() for ch in inner), repr(inner))
+                self.assertNotIn("  ", inner)
+
+    def test_exact_cleaning(self):
+        self.assertEqual(untrusted("a\n\n b\t c", 50), "`a b c`")
+        self.assertEqual(untrusted("it`s", 50), "`it's`")
+        self.assertEqual(untrusted("a\x1b[31mb", 50), "`a [31mb`")
+        self.assertEqual(untrusted("", 50), "`(empty)`")
+        self.assertEqual(untrusted("   ", 50), "`(empty)`")
+        self.assertEqual(untrusted(None, 50), "`None`")
+
+    def test_length_cap(self):
+        self.assertEqual(untrusted("x" * 10, 10), "`" + "x" * 10 + "`")
+        self.assertEqual(untrusted("x" * 11, 10), "`" + "x" * 10 + "...`")
+
+
+class ReadDescriptionTest(GateTestCase):
+    def folder(self, text, name="s"):
+        return write_tree(self.tmp / "q" / name, {"SKILL.md": text})
+
+    def test_reads_a_plain_description(self):
+        self.assertEqual(read_description(self.folder(skill_md("s", description="Does a thing."))), "Does a thing.")
+
+    def test_everything_unusable_is_none(self):
+        self.assertIsNone(read_description(self.tmp / "absent"))
+        self.assertIsNone(read_description(self.folder("no frontmatter here")))
+        self.assertIsNone(read_description(self.folder("---\nname: s\n---\n", "nodesc")))
+        self.assertIsNone(read_description(self.folder("---\nname: s\ndescription:   \n---\n", "blank")))
+        write_tree(self.tmp / "q" / "bad", {"SKILL.md": b"---\nname: s\ndescription: \xff\xfe\n---\n"})
+        self.assertIsNone(read_description(self.tmp / "q" / "bad"))
+        self.assertIsNone(read_description(self.folder(skill_md("big", description="x" * 70000), "big")))
+
+    def test_symlinks_are_never_followed(self):
+        real = self.folder(skill_md("real", description="secret description"), "real")
+        linked_file = self.tmp / "q" / "linked-file"
+        linked_file.mkdir()
+        (linked_file / "SKILL.md").symlink_to(real / "SKILL.md")
+        self.assertIsNone(read_description(linked_file))
+        linked_dir = self.tmp / "q" / "linked-dir"
+        linked_dir.symlink_to(real, target_is_directory=True)
+        self.assertIsNone(read_description(linked_dir))
+        self.assertEqual(read_description(real), "secret description")
+
+
+class RadarCase(GateTestCase):
+    def setUp(self):
+        super().setUp()
+        self.paths.home.mkdir(parents=True, exist_ok=True)
+        self.gh = FakeGithub()
+        self.sources = self.tmp / "radar" / "sources.json"
+        self.seen = self.tmp / "radar" / "seen.json"
+        self.out = self.tmp / "reports"
+        self.write_sources()
+
+    def write_sources(self, repos=("owner/repo",), **extra):
+        data = {"version": 1, "repos": list(repos)}
+        data.update(extra)
+        self.sources.parent.mkdir(parents=True, exist_ok=True)
+        self.sources.write_text(json.dumps(data), encoding="utf-8")
+
+    def publish_many(self, *fixtures, repo="owner/repo", sha=SHA):
+        """Put fixtures into one fake archive at skills/<fixture> and announce them in the fake GitHub tree."""
+        sources = {f"skills/{name}": materialize(name, self.tmp / "published", name) for name in fixtures}
+        self.archives[sha] = repo_tarball(sources)
+        self.gh.add(repo, paths=[f"skills/{name}/SKILL.md" for name in fixtures], sha=sha)
+
+    def run_it(self, **kwargs):
+        return run_radar(self.runtime(), self.gh, self.project, self.sources, self.seen, self.out, **kwargs)
+
+    def digest(self, path):
+        return path.read_text(encoding="utf-8")
+
+    def card(self, text, name):
+        """The text of one card: from its heading to the next heading of level 1 to 3."""
+        lines = text.splitlines()
+        start = next(i for i, line in enumerate(lines) if line.startswith("### ") and f"`{name}`" in line)
+        end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("#")), len(lines))
+        return "\n".join(lines[start:end])
+
+    def commands(self, card_text):
+        blocks = re.findall(r"```bash\n(.*?)\n```", card_text, re.S)
+        for block in blocks:
+            self.assertEqual(len(block.splitlines()), 1, "one command per code block")
+        return [shlex.split(block) for block in blocks]
+
+
+class RunTest(RadarCase):
+    def test_cards_verdicts_commands_and_the_digest_file(self):
+        self.publish_many("clean", "frontmatter-hooks", "injection")
+        path, result = self.run_it()
+        self.assertEqual(path, self.out / f"radar-{DAY}.md")
+        text = self.digest(path)
+        self.assertTrue(text.startswith(f"# skill-gate radar {DAY}\n"))
+        self.assertEqual(len(result.cards), 3)
+        for line in text.splitlines():
+            if line.startswith("#"):
+                self.assertRegex(line, ALLOWED_HEADING)
+
+        clean = self.card(text, "clean")
+        self.assertIn("PASS", clean.splitlines()[0])
+        token = make_token("clean", SHA, result.cards[0].result.tree_hash)
+        src = f"owner/repo@{SHA}"
+        self.assertEqual(self.commands(clean), [
+            ["skill-gate", "check", src, "--skill", "clean", "--path", "skills/clean"],
+            ["skill-gate", "try", src, "--skill", "clean", "--path", "skills/clean"],
+            ["skill-gate", "install", src, "--skill", "clean", "--path", "skills/clean", "--scope", "project", "--token", token],
+        ])
+        self.assertIn(f"`{src}`", clean)
+
+        review = self.card(text, "frontmatter-hooks")
+        self.assertIn("REVIEW", review.splitlines()[0])
+        cmds = self.commands(review)
+        self.assertEqual([c[1] for c in cmds], ["check", "try", "install"])
+        self.assertIn("--accept-review", cmds[1])
+        self.assertIn("--accept-review", cmds[2])
+        self.assertNotIn("--accept-review", cmds[0])
+
+    def test_block_card_has_only_the_check_command_and_no_way_to_install(self):
+        self.publish_many("injection")
+        path, result = self.run_it()
+        card = self.card(self.digest(path), "injection")
+        self.assertIn("BLOCK", card.splitlines()[0])
+        self.assertEqual([c[1] for c in self.commands(card)], ["check"])
+        for forbidden in ("skill-gate install", "skill-gate try", "--token", "--override", "--accept-review",
+                          result.cards[0].result.token, "sg1-"):
+            self.assertNotIn(forbidden, card)
+        self.assertRegex(card, r"(?m)^- Top findings:")
+
+    def test_top_findings_are_at_most_three_groups_most_severe_first(self):
+        self.publish_many("injection")
+        path, result = self.run_it()
+        card = self.card(self.digest(path), "injection")
+        lines = [line for line in card.splitlines() if re.match(r"^  - ", line)]
+        groups = list(result.cards[0].result.verdict.groups)
+        self.assertEqual(len(lines), min(3, len(groups)))
+        for line, category in zip(lines, groups):
+            self.assertIn(category, line)
+
+    def test_more_than_three_finding_groups_show_only_the_three_most_severe(self):
+        self.publish_many("clean")
+        self.scanner.report = skillspector_report([
+            skillspector_issue("LP3", "MEDIUM"), skillspector_issue("E1", "MEDIUM"), skillspector_issue("YR4", "HIGH"),
+            skillspector_issue("P1", "HIGH"), skillspector_issue("PE3", "HIGH")])
+        path, result = self.run_it()
+        groups = list(result.cards[0].result.verdict.groups)
+        self.assertEqual(len(groups), 5)
+        card = self.card(self.digest(path), "clean")
+        lines = [line for line in card.splitlines() if line.startswith("  - ")]
+        self.assertEqual(len(lines), 3)
+        for category in groups[:3]:
+            self.assertEqual(sum(category in line for line in lines), 1)
+        for category in groups[3:]:
+            self.assertFalse(any(category in line for line in lines))
+        self.assertEqual({"privilege", "exfiltration"}, set(groups[3:]))
+
+    def test_seen_gets_every_shown_new_pick_and_keeps_old_entries(self):
+        self.publish_many("clean", "injection")
+        save_seen(self.seen, {("old/repo", "old-skill"): SHA2})
+        self.run_it()
+        self.assertEqual(load_seen(self.seen), {("old/repo", "old-skill"): SHA2, ("owner/repo", "clean"): SHA,
+                                                ("owner/repo", "injection"): SHA})
+
+    def test_seen_skills_are_not_shown_again_and_a_second_run_writes_a_second_digest(self):
+        self.publish_many("clean")
+        first, _ = self.run_it()
+        first_text = self.digest(first)
+        second, result = self.run_it()
+        self.assertEqual(second, self.out / f"radar-{DAY}-2.md")
+        self.assertEqual(self.digest(first), first_text)
+        self.assertEqual(result.cards, [])
+        self.assertIn("No new or updated skills", self.digest(second))
+        third, _ = self.run_it()
+        self.assertEqual(third, self.out / f"radar-{DAY}-3.md")
+
+    def test_installed_skills_are_not_offered_as_new(self):
+        self.publish_many("clean", "noisy-legit")
+        write_tree(self.project / ".claude" / "skills" / "clean", {"SKILL.md": skill_md("clean")})
+        _, result = self.run_it()
+        self.assertEqual([c.candidate.name for c in result.cards], ["noisy-legit"])
+
+    def test_max_picks_limits_new_cards(self):
+        self.publish_many("clean", "noisy-legit", "injection")
+        self.write_sources(max_picks=2)
+        _, result = self.run_it()
+        self.assertEqual([c.candidate.name for c in result.cards], ["clean", "injection"])
+
+    def test_check_budget_stops_the_checks_and_the_digest_says_what_was_not_checked(self):
+        self.publish_many("clean", "frontmatter-hooks", "injection")
+        self.write_sources(budget={"max_checks": 2})
+        path, result = self.run_it()
+        text = self.digest(path)
+        self.assertEqual(len(result.cards), 2)
+        self.assertEqual(len(self.downloads), 2)
+        self.assertEqual([c.name for c in result.unchecked], ["injection"])
+        self.assertIn("## Not checked", text)
+        not_checked = text.split("## Not checked", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("`injection`", not_checked)
+        self.assertIn("2 of 2", text)
+        self.assertEqual(sorted(load_seen(self.seen)), [("owner/repo", "clean"), ("owner/repo", "frontmatter-hooks")])
+
+    def entry(self, name, sha=OLD, scope="project"):
+        return {"name": name, "skill_name": name, "source": "github.com/owner/repo", "sha": sha, "skill_path": f"skills/{name}",
+                "scope": scope, "path": str(self.project / ".claude" / "skills" / name), "tree_hash": "0" * 64,
+                "verdict": "PASS", "installed_at": "2026-01-01T00:00:00Z"}
+
+    def test_updates_are_checked_first_and_get_the_re_check_wording(self):
+        self.publish_many("clean", "noisy-legit")
+        save_lock(self.paths.lock_file("project", self.project), {"version": 1, "skills": {"noisy-legit": self.entry("noisy-legit")}})
+        self.write_sources(budget={"max_checks": 1})
+        path, result = self.run_it()
+        text = self.digest(path)
+        self.assertEqual([(c.candidate.kind, c.candidate.name) for c in result.cards], [("update", "noisy-legit")])
+        self.assertEqual([c.name for c in result.unchecked], ["clean"])
+        self.assertIn("## Updates", text)
+        self.assertNotIn("## New skills", text)
+        card = self.card(text, "noisy-legit")
+        self.assertIn("moved on", card)
+        self.assertIn(OLD[:12], card)
+        self.assertIn(SHA[:12], card)
+        for cmd in self.commands(card):
+            self.assertIn(f"owner/repo@{SHA}", cmd)
+        install = [c for c in self.commands(card) if c[1] == "install"]
+        self.assertEqual(install[0][install[0].index("--scope") + 1], "project")
+        self.assertEqual(load_seen(self.seen), {})
+
+    def test_an_update_in_the_user_scope_installs_with_the_user_scope(self):
+        self.publish_many("clean")
+        save_lock(self.paths.lock_file("user", self.project), {"version": 1, "skills": {"clean": self.entry("clean", scope="user")}})
+        path, _ = self.run_it()
+        install = [c for c in self.commands(self.card(self.digest(path), "clean")) if c[1] == "install"]
+        self.assertEqual(install[0][install[0].index("--scope") + 1], "user")
+
+    def test_a_check_that_fails_becomes_a_failed_card_and_is_not_marked_seen(self):
+        self.publish_many("clean", "noisy-legit")
+
+        def check_fn(source, name, rt, path=None):
+            if name == "clean":
+                raise SourceError("download is broken")
+            from skill_gate.gate import check
+            return check(source, name, rt, path=path)
+
+        path, result = self.run_it(check_fn=check_fn)
+        text = self.digest(path)
+        card = self.card(text, "clean")
+        self.assertIn("CHECK FAILED", card.splitlines()[0])
+        self.assertIn("download is broken", card)
+        self.assertEqual([c[1] for c in self.commands(card)], ["check"])
+        self.assertEqual(len(result.cards), 2)
+        self.assertEqual(sorted(load_seen(self.seen)), [("owner/repo", "noisy-legit")])
+
+    def test_api_budget_and_rate_limit_are_reported(self):
+        self.publish_many("clean")
+        self.write_sources(budget={"max_api_calls": 2})
+        path, result = self.run_it()
+        text = self.digest(path)
+        budget = text.split("## Budget", 1)[1]
+        self.assertIn("API calls: 2 of 2", budget)
+        self.assertIn("Stopped early", budget)
+        self.assertIn("budget", budget)
+        self.assertEqual(result.cards, [])
+        self.assertFalse(self.seen.exists())
+        repos = text.split("## Repositories", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("`owner/repo`", repos)
+
+    def test_budget_section_lists_calls_rate_limit_and_checks(self):
+        self.publish_many("clean")
+        path, _ = self.run_it()
+        budget = self.digest(path).split("## Budget", 1)[1]
+        self.assertIn("API calls: 3 of 20", budget)
+        self.assertIn("Rate limit remaining: 47", budget)
+        self.assertIn("Checks: 1 of 5", budget)
+        self.assertIn("Stopped early: none", budget)
+
+    def test_a_truncated_repo_is_reported_as_incomplete(self):
+        self.publish_many("clean")
+        self.gh.repos["owner/repo"]["truncated"] = True
+        path, result = self.run_it()
+        text = self.digest(path)
+        repos = text.split("## Repositories", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("incomplete", repos)
+        self.assertEqual(result.cards, [])
+
+    def test_hostile_text_cannot_inject_markdown_html_or_terminal_codes(self):
+        hostile = ("<img src=x onerror=alert(1)> [pwn](http://evil.example/x) \x1b[31m‮ `tick` https://evil.example @mention")
+        block = "|\n  first line\n  # Injected Heading\n  - [a](http://evil.example)\n  ```\n  <script>x()</script>"
+        write_tree(self.tmp / "published" / "evil-one", {"SKILL.md": skill_md("evil-one", description=hostile)})
+        write_tree(self.tmp / "published" / "evil-two", {"SKILL.md": skill_md("evil-two", description=block)})
+        self.archives[SHA] = repo_tarball({"skills/evil-one": self.tmp / "published" / "evil-one",
+                                           "skills/evil-two": self.tmp / "published" / "evil-two"})
+        self.gh.add("owner/repo", paths=["skills/evil-one/SKILL.md", "skills/evil-two/SKILL.md"])
+        path, _ = self.run_it()
+        text = self.digest(path)
+        in_fence = False
+        for line in text.splitlines():
+            if line.startswith("```"):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                self.assertTrue(line.startswith("skill-gate "), line)
+                continue
+            if line.startswith("#"):
+                self.assertRegex(line, ALLOWED_HEADING)
+            outside = CODE_SPAN.sub("", line)
+            for needle in ("<", ">", "](", "http", "@", "\x1b", "\u202e"):
+                self.assertNotIn(needle, outside, line)
+        self.assertFalse(in_fence)
+        self.assertTrue(all(ch.isprintable() or ch == "\n" for ch in text))
+        claim = [line for line in text.splitlines() if "claim" in line.lower() and "evil.example" in line]
+        self.assertTrue(claim)
+        for line in claim:
+            self.assertRegex(line, r"`[^`\n]*`$")
+
+    def test_description_is_labelled_as_the_authors_claim_and_capped(self):
+        write_tree(self.tmp / "published" / "wordy", {"SKILL.md": skill_md("wordy", description="word " * 200)})
+        self.archives[SHA] = repo_tarball({"skills/wordy": self.tmp / "published" / "wordy"})
+        self.gh.add("owner/repo", paths=["skills/wordy/SKILL.md"])
+        path, _ = self.run_it()
+        line = next(l for l in self.card(self.digest(path), "wordy").splitlines() if "claim" in l.lower())
+        self.assertIn("not verified", line)
+        self.assertLessEqual(len(line), 400)
+        self.assertTrue(line.endswith("...`"))
+
+    def test_no_network_when_the_config_or_the_seen_file_is_invalid(self):
+        self.publish_many("clean")
+        self.sources.write_text("{nope", encoding="utf-8")
+        with self.assertRaises(GateError):
+            self.run_it()
+        self.write_sources()
+        self.seen.write_text("[]", encoding="utf-8")
+        with self.assertRaises(GateError):
+            self.run_it()
+        self.assertEqual(self.gh.calls, [])
+        self.assertFalse(self.out.exists())
+
+    def test_an_existing_digest_is_never_overwritten_even_through_a_symlink(self):
+        self.publish_many("clean")
+        self.out.mkdir()
+        victim = self.tmp / "victim.txt"
+        victim.write_text("keep", encoding="utf-8")
+        (self.out / f"radar-{DAY}.md").symlink_to(victim)
+        path, _ = self.run_it()
+        self.assertEqual(victim.read_text(encoding="utf-8"), "keep")
+        self.assertEqual(path, self.out / f"radar-{DAY}-2.md")
+
+    def test_a_symlinked_output_folder_is_refused(self):
+        self.publish_many("clean")
+        real = self.tmp / "elsewhere"
+        real.mkdir()
+        self.out.symlink_to(real)
+        with self.assertRaises(GateError):
+            self.run_it()
+        self.assertEqual(list(real.iterdir()), [])
+        self.assertFalse(self.seen.exists())
+
+    def test_radar_never_installs_or_writes_skill_folders(self):
+        self.publish_many("clean", "injection")
+        self.run_it()
+        self.assertFalse((self.project / ".claude").exists())
+        self.assertFalse((self.paths.home / ".claude").exists())
+        self.assertFalse((self.paths.data / "skill-gate.lock.json").exists())
+        self.assertFalse((self.project / "skill-gate.lock.json").exists())
+
+    def test_no_authorization_and_only_api_urls_reach_the_fetcher(self):
+        self.publish_many("clean")
+        self.run_it()
+        self.assertTrue(self.gh.calls)
+        self.assertTrue(all(url.startswith("https://api.github.com/") for url in self.gh.calls))
+
+
+class RadarCliTest(RadarCase):
+    def run_cli(self, *extra):
+        out, err = io.StringIO(), io.StringIO()
+        argv = ["radar", "--sources", str(self.sources), "--seen", str(self.seen), "--out-dir", str(self.out),
+                "--project", str(self.project), *extra]
+        with mock.patch.object(realio, "github_api_get", self.gh):
+            code = cli.main(argv, runtime_factory=lambda: self.runtime(), stdout=out, stderr=err)
+        text = out.getvalue()
+        return code, (json.loads(text) if text.strip() else None), err.getvalue()
+
+    def test_success_prints_json_and_the_digest_path(self):
+        self.publish_many("clean", "injection")
+        code, data, err = self.run_cli()
+        digest = self.out / f"radar-{DAY}.md"
+        self.assertEqual(code, 0)
+        self.assertEqual(data["digest"], str(digest))
+        self.assertTrue(digest.is_file())
+        self.assertEqual((data["cards"], data["new"], data["updates"], data["unchecked"]), (2, 2, 0, 0))
+        self.assertEqual((data["api_calls"], data["max_api_calls"], data["checks"], data["max_checks"]), (3, 20, 2, 5))
+        self.assertEqual((data["rate_remaining"], data["stop_reason"], data["repos_ok"]), (47, None, 1))
+        self.assertIn(str(digest), err)
+
+    def test_stopping_early_still_exits_0_when_one_repo_was_read(self):
+        self.write_sources(repos=("owner/repo", "other/repo"), budget={"max_api_calls": 3})
+        self.publish_many("clean")
+        self.gh.add("other/repo", paths=["skills/x/SKILL.md"])
+        code, data, err = self.run_cli()
+        self.assertEqual(code, 0)
+        self.assertIn("budget", data["stop_reason"])
+        self.assertIn("stopped early", err)
+
+    def test_nothing_read_exits_30_but_the_digest_is_still_written(self):
+        self.publish_many("clean")
+        self.gh.override[("owner/repo", "repo")] = reply(403, b"{}", x_ratelimit_remaining="0")
+        code, data, err = self.run_cli()
+        self.assertEqual(code, 30)
+        self.assertEqual(data["repos_ok"], 0)
+        self.assertIn("403", data["stop_reason"])
+        self.assertTrue((self.out / f"radar-{DAY}.md").is_file())
+
+    def test_invalid_sources_exit_30_without_network(self):
+        self.sources.write_text('{"version": 1, "repos": []}', encoding="utf-8")
+        code, data, err = self.run_cli()
+        self.assertEqual((code, data), (30, None))
+        self.assertEqual(self.gh.calls, [])
+        self.assertIn("skill-gate:", err)
+
+    def test_missing_sources_exit_30(self):
+        self.sources.unlink()
+        code, data, _ = self.run_cli()
+        self.assertEqual((code, data), (30, None))
+
+    def test_no_abbreviations_and_no_install_flags(self):
+        for extra in (["--sou", "x"], ["--se", "x"], ["--out", "x"], ["--token", "sg1-0"], ["--override", "some long reason"], ["--accept-review"]):
+            with self.subTest(extra=extra):
+                with self.assertRaises(SystemExit) as caught:
+                    self.run_cli(*extra)
+                self.assertEqual(caught.exception.code, 2)
+
+    def test_default_paths_point_into_the_repo_checkout(self):
+        parser_defaults = cli._build_parser().parse_args(["radar"])
+        root = cli.POLICY_FILE.parent.parent
+        self.assertEqual(parser_defaults.sources, str(root / "radar" / "sources.json"))
+        self.assertEqual(parser_defaults.seen, str(root / "radar" / "seen.json"))
+        self.assertEqual(parser_defaults.out_dir, str(root / "reports"))
+        self.assertEqual(parser_defaults.project, ".")
