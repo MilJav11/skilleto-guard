@@ -487,6 +487,8 @@ def read_description(folder) -> str | None:
     """Read folder/SKILL.md as untrusted data and return its frontmatter description, or None.
 
     A symlinked folder or SKILL.md is never followed; anything unreadable or malformed is None.
+    Only the first 65536 bytes are read (G4h H6); a frontmatter that does not close inside them
+    gives None.
     """
     folder = Path(folder)
     if os.path.islink(folder) or not folder.is_dir():
@@ -495,16 +497,34 @@ def read_description(folder) -> str | None:
     try:
         fd = os.open(folder / "SKILL.md", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
+        if not stat.S_ISREG(info.st_mode):
             return None
-        data = os.read(fd, 65537)
+        data = b""
+        while len(data) < 65536:
+            chunk = os.read(fd, 65536 - len(data))
+            if not chunk:
+                break
+            data += chunk
     except OSError:
         return None
     finally:
         if fd is not None:
             os.close(fd)
     try:
-        fm = parse_frontmatter(data.decode("utf-8"))
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        if len(data) < 65536:
+            return None
+        for cut in (1, 2, 3):
+            try:
+                text = data[:-cut].decode("utf-8")
+                break
+            except UnicodeDecodeError:
+                continue
+        else:
+            return None
+    try:
+        fm = parse_frontmatter(text)
     except Exception:
         return None
     description = fm.get("description")
@@ -546,7 +566,21 @@ def _render_card(card: Card, number: int) -> str:
                 if top.line is not None:
                     where += f":{top.line}"
                 count = len(findings)
-                text = (f"{category}: {count} finding{'' if count == 1 else 's'}; "
+                rule_counts = []
+                seen_rules: set[str] = set()
+                for finding in findings:
+                    if finding.rule not in seen_rules:
+                        seen_rules.add(finding.rule)
+                        rule_counts.append([finding.rule, 0])
+                    for entry in rule_counts:
+                        if entry[0] == finding.rule:
+                            entry[1] += 1
+                            break
+                shown = ", ".join(f"{rule} x{n}" for rule, n in rule_counts[:5])
+                hidden = len(rule_counts) - 5
+                if hidden > 0:
+                    shown += f", +{hidden} more rules"
+                text = (f"{category}: {count} finding{'' if count == 1 else 's'} ({shown}); "
                         f"top: {top.rule} ({top.severity}) at {where}: {top.message[:160]}")
                 lines.append("  - " + untrusted(text, 300))
         claim = untrusted(card.description, 300) if card.description is not None else "none"

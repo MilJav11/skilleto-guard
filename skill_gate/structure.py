@@ -10,13 +10,31 @@ from pathlib import Path
 
 from .frontmatter import FrontmatterError, parse_frontmatter
 from .model import Finding, GateError, validate_skill_name
+from .rules import SCRIPT_SUFFIXES
 from .treehash import list_entries
 
 ARCHIVE_SUFFIXES = (
     ".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar", ".jar", ".whl", ".egg",
 )
 
+# G4h P1 (owner, 2026-12-14): fonts and raster images, recognised by extension AND content. SVG and
+# PDF are never assets (they can carry script).
+ASSET_SIGNATURES = {
+    ".ttf": (b"\x00\x01\x00\x00", b"true"),
+    ".otf": (b"OTTO",),
+    ".woff": (b"wOFF",),
+    ".woff2": (b"wOF2",),
+    ".png": (b"\x89PNG\r\n\x1a\n",),
+    ".jpg": (b"\xff\xd8\xff",),
+    ".jpeg": (b"\xff\xd8\xff",),
+    ".gif": (b"GIF87a", b"GIF89a"),
+    ".ico": (b"\x00\x00\x01\x00",),
+}
+
 URL_RE = re.compile(r"https?://[^\s<>()\[\]\"'`]+")
+
+# G4h P4 (owner, 2026-12-14): a long line of normal prose in these files is REVIEW, not an obfuscation BLOCK.
+PROSE_SUFFIXES = (".md", ".markdown", ".txt")
 
 
 @dataclass
@@ -25,6 +43,7 @@ class StructureReport:
     files: list[str] = field(default_factory=list)
     urls: list[str] = field(default_factory=list)
     frontmatter: dict[str, str] = field(default_factory=dict)
+    assets: set[str] = field(default_factory=set)
 
 
 def _is_archive(path: str) -> bool:
@@ -129,8 +148,23 @@ def _check_symlink(root: Path, root_resolved: Path, entry_path: str, report: Str
 
 def _scan_text_file(path: str, text: str, max_line_length: int | None, report: StructureReport) -> None:
     if max_line_length is not None:
+        long_line_found = False
         for lineno, line in enumerate(text.split("\n"), start=1):
             if len(line) > max_line_length:
+                if path.lower().endswith(PROSE_SUFFIXES) and sum(1 for ch in line if ch.isspace()) * 10 >= len(line):
+                    if not long_line_found:
+                        long_line_found = True
+                        report.findings.append(
+                            Finding(
+                                "structure.long_line",
+                                "MEDIUM",
+                                "structure",
+                                f"line {lineno} is {len(line)} characters of prose (at least 10% whitespace), longer than the limit of {max_line_length}",
+                                file=path,
+                                line=lineno,
+                            )
+                        )
+                    continue
                 report.findings.append(
                     Finding(
                         "structure.minified",
@@ -146,6 +180,42 @@ def _scan_text_file(path: str, text: str, max_line_length: int | None, report: S
         report.urls.append(match.group(0).rstrip(".,;:"))
 
 
+def passive_assets(root: Path, entries) -> set[str]:
+    """G4h P1: font/raster files whose extension and content signature match, or nothing if the skill
+    has anything executable. Fail closed: any doubt means no assets at all."""
+    full_of = {entry.path: os.path.join(root, *entry.path.split("/")) for entry in entries}
+    for entry in entries:
+        if entry.kind in ("file", "symlink") and entry.path.lower().endswith(SCRIPT_SUFFIXES):
+            return set()
+    for entry in entries:
+        if entry.kind != "file":
+            continue
+        full = full_of[entry.path]
+        try:
+            with open(full, "rb") as handle:
+                head = handle.read(2)
+            mode = os.lstat(full).st_mode
+        except OSError:
+            return set()
+        if head == b"#!" or mode & 0o111:
+            return set()
+    assets: set[str] = set()
+    for entry in entries:
+        if entry.kind != "file":
+            continue
+        signatures = ASSET_SIGNATURES.get(os.path.splitext(entry.path)[1].lower())
+        if not signatures:
+            continue
+        try:
+            with open(full_of[entry.path], "rb") as handle:
+                head = handle.read(16)
+        except OSError:
+            continue
+        if any(head.startswith(signature) for signature in signatures):
+            assets.add(entry.path)
+    return assets
+
+
 def check_structure(root: Path, expected_name: str, limits: dict) -> StructureReport:
     root = Path(root)
     report = StructureReport()
@@ -155,7 +225,11 @@ def check_structure(root: Path, expected_name: str, limits: dict) -> StructureRe
     max_files = limits.get("max_files")
     max_file_bytes = limits.get("max_file_bytes")
     max_total_bytes = limits.get("max_total_bytes")
+    max_asset_total_bytes = limits.get("max_asset_total_bytes")
     max_line_length = limits.get("max_line_length")
+
+    assets = passive_assets(root, entries) if max_asset_total_bytes is not None else set()
+    report.assets = assets
 
     _check_skill_md(root, expected_name, report)
 
@@ -174,8 +248,12 @@ def check_structure(root: Path, expected_name: str, limits: dict) -> StructureRe
             Finding("structure.too_many_files", "CRITICAL", "structure", f"{len(regular)} regular files, limit is {max_files}")
         )
     total = 0
+    asset_total = 0
     for entry in regular:
-        total += entry.size
+        if entry.path in assets:
+            asset_total += entry.size
+        else:
+            total += entry.size
         if max_file_bytes is not None and entry.size > max_file_bytes:
             report.findings.append(
                 Finding(
@@ -190,6 +268,10 @@ def check_structure(root: Path, expected_name: str, limits: dict) -> StructureRe
         report.findings.append(
             Finding("structure.total_too_large", "CRITICAL", "structure", f"total size is {total} bytes, limit is {max_total_bytes}")
         )
+    if max_asset_total_bytes is not None and asset_total > max_asset_total_bytes:
+        report.findings.append(
+            Finding("structure.assets_too_large", "CRITICAL", "structure", f"passive assets total {asset_total} bytes, limit is {max_asset_total_bytes}")
+        )
 
     for entry in regular:
         if _is_archive(entry.path):
@@ -198,6 +280,18 @@ def check_structure(root: Path, expected_name: str, limits: dict) -> StructureRe
             )
         if max_file_bytes is not None and entry.size > max_file_bytes:
             continue
+        is_asset = entry.path in assets
+        if is_asset:
+            report.findings.append(
+                Finding(
+                    "structure.passive_asset",
+                    "MEDIUM",
+                    "structure",
+                    "font or image file (extension and content signature match, no script in the skill); no scanner inspects it: "
+                    "check that the skill needs it",
+                    file=entry.path,
+                )
+            )
         full = os.path.join(root, *entry.path.split("/"))
         try:
             with open(full, "rb") as handle:
@@ -209,16 +303,18 @@ def check_structure(root: Path, expected_name: str, limits: dict) -> StructureRe
             )
             continue
         if b"\x00" in data[:8192]:
-            report.findings.append(
-                Finding("structure.binary", "CRITICAL", "structure", "NUL byte in the first 8192 bytes", file=entry.path)
-            )
+            if not is_asset:
+                report.findings.append(
+                    Finding("structure.binary", "CRITICAL", "structure", "NUL byte in the first 8192 bytes", file=entry.path)
+                )
             continue
         try:
             text = data.decode("utf-8")
         except UnicodeDecodeError:
-            report.findings.append(
-                Finding("structure.binary", "CRITICAL", "structure", "not valid UTF-8", file=entry.path)
-            )
+            if not is_asset:
+                report.findings.append(
+                    Finding("structure.binary", "CRITICAL", "structure", "not valid UTF-8", file=entry.path)
+                )
             continue
         _scan_text_file(entry.path, text, max_line_length, report)
 

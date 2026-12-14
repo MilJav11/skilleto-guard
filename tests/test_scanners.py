@@ -689,3 +689,183 @@ class ObfuscatedTextPartialTest(ScannerTestCase):
         report["metadata"]["skillspector_version"] = "2.13.8"
         findings = self.scan(report, lambda rel: None)
         self.assertEqual([f.rule for f in findings], ["scanner.unpinned"])
+
+
+class ReferenceUnresolvedTest(ScannerTestCase):
+    """G4h H1 P5 (owner, 2026-12-14): `reference_unresolved` (a reference matched several bundled files) joins the R1
+    allowlist next to static_parse_limit and reference_missing; it also counts as allowed next to
+    obfuscated_instruction_text (G4e E2 path)."""
+
+    entry = staticmethod(PartialAllowedTest.entry)
+    partial = PartialAllowedTest.partial
+
+    def test_allowed_alone(self):
+        findings = self.run_with(FakeScanner(self.partial("clean", [self.entry("SKILL.md", "reference_unresolved")]))).findings
+        self.assertEqual([(f.rule, f.severity, f.category) for f in findings], [("scanner.partial", "MEDIUM", "scanner_partial")])
+        self.assertIn("SKILL.md: reference_unresolved", findings[0].message)
+        self.assertEqual(evaluate(findings, default_policy()).verdict, "REVIEW")
+
+    def test_allowed_next_to_the_other_allowed_reasons(self):
+        ledger = [self.entry("SKILL.md", "reference_unresolved"), self.entry("SKILL.md", "reference_missing"),
+                  self.entry("a.js", "static_parse_limit")]
+        findings = self.run_with(FakeScanner(self.partial("injection", ledger), exit_code=1)).findings
+        self.assertEqual(findings[0].rule, "scanner.partial")
+        self.assertEqual([(f.rule, f.severity, f.category) for f in findings[1:]], REAL_EXPECTED["injection"])
+
+    def test_next_to_an_unknown_reason_it_stays_an_error(self):
+        for other in ("opaque_content", "referenced_uninspected", "Reference_Unresolved"):
+            with self.subTest(other=other):
+                ledger = [self.entry("SKILL.md", "reference_unresolved"), self.entry("b.md", other)]
+                findings = self.run_with(FakeScanner(self.partial("injection", ledger), exit_code=1)).findings
+                self.assertEqual((findings[0].rule, findings[0].category), ("scanner.error", "scanner_error"))
+                self.assertEqual({f.severity for f in findings[1:]}, {"LOW"})
+
+    def test_fatal_or_failed_entries_stay_errors(self):
+        for entry in (self.entry("SKILL.md", "reference_unresolved", fatal=True),
+                      self.entry("SKILL.md", "reference_unresolved", outcome="failed")):
+            with self.subTest(entry=entry):
+                findings = self.run_with(FakeScanner(self.partial("clean", [entry]))).findings
+                self.assertEqual([f.rule for f in findings], ["scanner.error"])
+
+    def test_next_to_obfuscated_text_it_takes_the_e2_path(self):
+        ledger = [self.entry("SKILL.md", "reference_unresolved"),
+                  self.entry("shared/models.md", "obfuscated_instruction_text")]
+        checked = []
+        result = run_skillspector(self.skill, "skillspector", 300, FakeScanner(self.partial("clean", ledger)), self.work, PIN,
+                                  self.identify, hidden_text=lambda rel: checked.append(rel))
+        self.assertEqual(checked, ["shared/models.md"])
+        self.assertEqual([(f.rule, f.severity, f.file) for f in result.findings],
+                         [("scanner.partial", "MEDIUM", None), ("scanner.obfuscated_text", "HIGH", "shared/models.md")])
+
+
+class ReferencedUninspectedAssetTest(ScannerTestCase):
+    """G4h H2 P1c (owner, 2026-12-14): `referenced_uninspected` counts as an allowed partial reason (next to the R1
+    allowlist, and next to obfuscated_instruction_text for the E2 path) ONLY if the report has at least one scope
+    exclusion and EVERY scope exclusion is a dict with reason_code "binary_content" on a path for which the injected
+    `is_passive_asset(path)` returns exactly True. Without the callback, or on any doubt, it stays scanner.error.
+
+    SkillSpector v2.13.9 (pinned clone, read-only grep, G4h) emits the reason in three places: a SKILL.md reference
+    whose target was not inspected (path = the referencing file, the canvas-design case), a referenced excluded
+    artifact (path = the artifact), and plugin-manifest hook paths. Our decision rests on the scope exclusions only."""
+
+    entry = staticmethod(PartialAllowedTest.entry)
+    RU = "referenced_uninspected"
+    FONTS = ["canvas-fonts/A-Regular.ttf", "canvas-fonts/B-Bold.ttf"]
+
+    @staticmethod
+    def exclusion(path, code="binary_content", **extra):
+        return {"outcome": "out_of_scope", "phase": "static", "reason_code": code,
+                "message": "Binary content is unsupported by this analyzer.", "path": path, "start_line": None,
+                "end_line": None, "fatal": False, "analyzers": ["static_patterns_prompt_injection"], **extra}
+
+    def report(self, ledger, exclusions, base="clean"):
+        report = copy.deepcopy(real_report(base))
+        report["analysis_completeness"].update(is_complete=False, status="partial", ledger_exceptions=ledger)
+        if exclusions is not None:
+            report["analysis_completeness"]["scope_exclusions"] = exclusions
+        else:
+            report["analysis_completeness"].pop("scope_exclusions", None)
+        return report
+
+    def canvas(self, exclusions=None):
+        ledger = [self.entry("SKILL.md", self.RU, phase="reference_resolution", start_line=108, end_line=108)]
+        return self.report(ledger, [self.exclusion(p) for p in self.FONTS] if exclusions is None else exclusions)
+
+    def scan(self, report, is_asset=lambda rel: rel in ReferencedUninspectedAssetTest.FONTS, hidden_text=None, exit_code=0,
+             **kwargs):
+        self.asked = []
+
+        def callback(rel):
+            self.asked.append(rel)
+            return is_asset(rel)
+
+        return run_skillspector(self.skill, "skillspector", 300, FakeScanner(report, exit_code=exit_code), self.work, PIN,
+                                self.identify, hidden_text=hidden_text, is_passive_asset=callback, **kwargs).findings
+
+    def assert_error(self, findings):
+        self.assertEqual((findings[0].rule, findings[0].severity, findings[0].category),
+                         ("scanner.error", "CRITICAL", "scanner_error"))
+        self.assertNotIn("scanner.partial", [f.rule for f in findings])
+
+    def test_canvas_design_shape_is_a_partial_review(self):
+        findings = self.scan(self.canvas())
+        self.assertEqual([(f.rule, f.severity, f.category) for f in findings], [("scanner.partial", "MEDIUM", "scanner_partial")])
+        self.assertIn("SKILL.md: referenced_uninspected", findings[0].message)
+        self.assertEqual(sorted(self.asked), self.FONTS)
+        self.assertEqual(evaluate(findings, default_policy()).verdict, "REVIEW")
+
+    def test_issues_count_at_full_severity(self):
+        report = self.canvas()
+        report["issues"] = copy.deepcopy(real_report("injection")["issues"])
+        findings = self.scan(report, exit_code=1)
+        self.assertEqual(findings[0].rule, "scanner.partial")
+        self.assertEqual([(f.rule, f.severity, f.category) for f in findings[1:]], REAL_EXPECTED["injection"])
+
+    def test_next_to_the_r1_reasons(self):
+        ledger = [self.entry("SKILL.md", self.RU), self.entry("SKILL.md", "reference_missing"),
+                  self.entry("SKILL.md", "reference_unresolved"), self.entry("a.md", "static_parse_limit")]
+        findings = self.scan(self.report(ledger, [self.exclusion(p) for p in self.FONTS]))
+        self.assertEqual([f.rule for f in findings], ["scanner.partial"])
+
+    def test_one_exclusion_that_is_not_an_asset(self):
+        exclusions = [self.exclusion(self.FONTS[0]), self.exclusion("bin/tool")]
+        self.assert_error(self.scan(self.canvas(exclusions)))
+
+    def test_one_exclusion_with_another_reason(self):
+        for code in ("opaque_content", "user_excluded", "Binary_Content", None, 3):
+            with self.subTest(code=code):
+                exclusions = [self.exclusion(self.FONTS[0]), self.exclusion(self.FONTS[1], code=code)]
+                self.assert_error(self.scan(self.canvas(exclusions)))
+
+    def test_no_or_malformed_exclusions(self):
+        cases = {"empty list": [], "not a list": "canvas-fonts", "a dict": {"path": self.FONTS[0]}, "a number": 5, "true": True,
+                 "non-dict entry": [self.exclusion(self.FONTS[0]), "junk"], "None entry": [None],
+                 "path missing": [{k: v for k, v in self.exclusion(self.FONTS[0]).items() if k != "path"}],
+                 "path empty": [self.exclusion("")], "path not a string": [self.exclusion(7)]}
+        for label, exclusions in cases.items():
+            with self.subTest(case=label):
+                self.assert_error(self.scan(self.canvas(exclusions), is_asset=lambda rel: True))
+        with self.subTest(case="key missing"):
+            self.assert_error(self.scan(self.report([self.entry("SKILL.md", self.RU)], None), is_asset=lambda rel: True))
+
+    def test_callback_must_return_exactly_true(self):
+        for answer in (1, "yes", [1], None, False):
+            with self.subTest(answer=answer):
+                self.assert_error(self.scan(self.canvas(), is_asset=lambda rel, a=answer: a))
+
+    def test_callback_errors_fail_closed(self):
+        def boom(rel):
+            raise OSError("gone")
+        self.assert_error(self.scan(self.canvas(), is_asset=boom))
+
+    def test_without_the_callback_it_stays_an_error(self):
+        findings = run_skillspector(self.skill, "skillspector", 300, FakeScanner(self.canvas()), self.work, PIN,
+                                    self.identify).findings
+        self.assert_error(findings)
+
+    def test_bad_ledger_entries_stay_errors(self):
+        for entry in (self.entry("SKILL.md", self.RU, fatal=True), self.entry("SKILL.md", self.RU, outcome="failed"),
+                      self.entry("", self.RU)):
+            with self.subTest(entry=entry):
+                self.assert_error(self.scan(self.report([entry], [self.exclusion(p) for p in self.FONTS])))
+
+    def test_next_to_an_unknown_reason_it_stays_an_error(self):
+        ledger = [self.entry("SKILL.md", self.RU), self.entry("b.bin", "opaque_content")]
+        self.assert_error(self.scan(self.report(ledger, [self.exclusion(p) for p in self.FONTS])))
+
+    def test_assets_do_not_allow_other_unknown_reasons(self):
+        self.assert_error(self.scan(self.report([self.entry("b.bin", "opaque_content")],
+                                                [self.exclusion(p) for p in self.FONTS])))
+
+    def test_next_to_obfuscated_text_with_assets_takes_the_e2_path(self):
+        ledger = [self.entry("SKILL.md", self.RU), self.entry("notes.md", "obfuscated_instruction_text")]
+        checked = []
+        findings = self.scan(self.report(ledger, [self.exclusion(p) for p in self.FONTS]),
+                             hidden_text=lambda rel: checked.append(rel))
+        self.assertEqual(checked, ["notes.md"])
+        self.assertEqual([(f.rule, f.file) for f in findings], [("scanner.partial", None), ("scanner.obfuscated_text", "notes.md")])
+
+    def test_next_to_obfuscated_text_without_assets_it_stays_an_error(self):
+        ledger = [self.entry("SKILL.md", self.RU), self.entry("notes.md", "obfuscated_instruction_text")]
+        findings = self.scan(self.report(ledger, [self.exclusion("bin/tool")]), hidden_text=lambda rel: None)
+        self.assert_error(findings)

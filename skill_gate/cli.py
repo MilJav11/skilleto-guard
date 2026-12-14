@@ -166,7 +166,12 @@ def _print_summary(result, stderr) -> str:
     if verdict == "BLOCK":
         print("installation is refused: BLOCK", file=stderr)
         if result.overridable:
-            print("owner override possible: every blocking finding is a scanner issue (HIGH or lower); read them, then run:",
+            blocking = len(result.verdict.blocking)
+            other = sum(1 for reason in result.verdict.reasons if reason.startswith("REVIEW: "))
+            print("owner override possible: every blocking finding is overridable (scanner issues HIGH or lower, "
+                  "scanner.obfuscated_text, or skill-gate's rule.reviewer_prose / rule.secret_paths HIGH)",
+                  file=stderr)
+            print(f"Override needs your review of {blocking} blocking and {other} other findings; read them all, then run:",
                   file=stderr)
             return "override"
         blockers = result.override_blockers

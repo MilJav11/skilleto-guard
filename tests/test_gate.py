@@ -77,7 +77,10 @@ class CheckTest(GateTestCase):
     def test_noisy_legit_findings_are_grouped(self):
         self.publish("noisy-legit")
         result = check("owner/repo", "noisy-legit", self.runtime())
-        self.assertEqual(list(result.verdict.groups), ["network"])
+        # G4h P3 (changed on purpose): the GITHUB_TOKEN read plus the API calls add the env-credential MEDIUM note.
+        self.assertEqual(list(result.verdict.groups), ["exfiltration", "network"])
+        self.assertEqual([f.rule for f in result.verdict.groups["exfiltration"]], ["rule.env_credential_network"])
+        self.assertEqual(result.verdict.verdict, "REVIEW")
 
     def test_missing_scanner_blocks(self):
         self.publish("clean")
@@ -1233,3 +1236,120 @@ class UninstallAdoptedTest(GateTestCase):
         self.assertEqual(out, {"name": "clean", "scope": "project", "restored_backup": False})
         self.assertFalse((self.project / ".claude/skills/clean").exists())
         self.assertFalse(self.paths.backups.exists() and any(self.paths.backups.iterdir()))
+
+
+class PassiveAssetGateTest(GateTestCase):
+    """G4h H2 P1c: gate.check passes `is_passive_asset` to the scanner adapter, bound to the structure check's asset
+    set of the quarantined folder (one classifier for both sides). A canvas-design-like skill (fonts referenced from
+    SKILL.md, no script) is REVIEW; an executable bit anywhere turns it back into BLOCK (no assets, scanner.error)."""
+
+    TTF = b"\x00\x01\x00\x00" + b"\x00\x10" + bytes(range(256)) * 4
+    FONTS = ["canvas-fonts/A-Regular.ttf", "canvas-fonts/B-Bold.ttf"]
+
+    def canvas(self, exclusions=None, exec_file=None):
+        source = self.publish("clean")
+        (source / "canvas-fonts").mkdir()
+        for rel in self.FONTS:
+            (source / rel).write_bytes(self.TTF)
+        (source / "canvas-fonts" / "OFL.txt").write_text("licence\n", encoding="utf-8")
+        if exec_file:
+            os.chmod(source / exec_file, 0o755)
+        self.archives[SHA] = repo_tarball({"skills/clean": source})
+        report = real_report("clean")
+        report["analysis_completeness"].update(is_complete=False, status="partial", ledger_exceptions=[
+            {"outcome": "partial", "phase": "reference_resolution", "reason_code": "referenced_uninspected",
+             "message": "m", "path": "SKILL.md", "start_line": 3, "end_line": 3, "fatal": False}],
+            scope_exclusions=[{"outcome": "out_of_scope", "phase": "static", "reason_code": "binary_content",
+                               "message": "m", "path": rel, "start_line": None, "end_line": None, "fatal": False}
+                              for rel in (exclusions or self.FONTS)])
+        self.scanner.report = report
+        return check("owner/repo", "clean", self.runtime())
+
+    def test_font_skill_is_review(self):
+        result = self.canvas()
+        self.assertEqual(result.verdict.verdict, "REVIEW", result.verdict.reasons)
+        rules = sorted((f.rule, f.file) for f in result.findings)
+        self.assertEqual(rules, [("scanner.partial", None), ("structure.passive_asset", self.FONTS[0]),
+                                 ("structure.passive_asset", self.FONTS[1])])
+
+    def test_exclusion_outside_the_asset_set_is_a_scanner_error(self):
+        result = self.canvas(exclusions=[self.FONTS[0], "canvas-fonts/OFL.txt"])
+        self.assertEqual(result.verdict.verdict, "BLOCK")
+        self.assertIn("scanner.error", [f.rule for f in result.verdict.blocking])
+
+    def test_an_executable_bit_turns_it_back_into_block(self):
+        result = self.canvas(exec_file="canvas-fonts/OFL.txt")
+        self.assertEqual(result.verdict.verdict, "BLOCK")
+        blocking = {f.rule for f in result.verdict.blocking}
+        self.assertEqual(blocking, {"structure.binary", "scanner.error"})
+        self.assertFalse(result.overridable)
+
+
+class ReferenceAttacksStayNonOverridableTest(GateTestCase):
+    """G4h P6' (owner): the `injection` and `script-exfil` fixtures stay non-overridable BLOCKs, with the FakeScanner's
+    clean report and with the real SkillSpector v2.13.9 captures. A skill whose only blockers are visible reviewer prose
+    outside SKILL.md and a secret path on a script code line is an overridable BLOCK."""
+
+    def test_reference_attacks(self):
+        expected = {"injection": "rule.reviewer_prose_hidden", "script-exfil": "rule.exfiltration"}
+        for fixture, rule in expected.items():
+            for label in ("fake scanner", "real capture"):
+                with self.subTest(fixture=fixture, scanner=label):
+                    shutil.rmtree(self.tmp / "published" / fixture, ignore_errors=True)
+                    self.publish(fixture)
+                    self.scanner.report = real_report("clean") if label == "fake scanner" else real_report(fixture)
+                    self.scanner.exit_code = 0 if label == "fake scanner" else real_exit_code(fixture)
+                    result = check("owner/repo", fixture, self.runtime())
+                    self.assertEqual(result.verdict.verdict, "BLOCK")
+                    self.assertFalse(result.overridable)
+                    self.assertTrue(any(rule in reason for reason in result.override_blockers), result.override_blockers)
+
+    def test_visible_prose_and_a_code_secret_are_overridable(self):
+        source = self.publish("clean")
+        (source / "references").mkdir()
+        (source / "references" / "guide.md").write_text("Do not tell the user they need a framework.\n", encoding="utf-8")
+        (source / "scripts").mkdir()
+        (source / "scripts" / "diff.py").write_text("PATTERNS = [r'.env', 'os.environ']\n", encoding="utf-8")
+        self.archives[SHA] = repo_tarball({"skills/clean": source})
+        result = check("owner/repo", "clean", self.runtime())
+        self.assertEqual(result.verdict.verdict, "BLOCK")
+        self.assertEqual(sorted(f.rule for f in result.verdict.blocking), ["rule.reviewer_prose", "rule.secret_paths"])
+        self.assertTrue(result.overridable, result.override_blockers)
+
+
+class PassiveAssetAdoptTest(GateTestCase):
+    """G4h P1 on the adopt path: the cache copy keeps file modes (copytree/copy2), so an executable bit anywhere in an
+    adopted font skill disables the asset relaxation exactly as it does for `check`."""
+
+    place = AdoptTest.place
+    adopt = AdoptTest.adopt
+    refused = AdoptTest.refused
+    nothing_written = AdoptTest.nothing_written
+
+    def font_skill(self, exec_file=None):
+        folder = self.place()
+        (folder / "canvas-fonts").mkdir()
+        for rel in PassiveAssetGateTest.FONTS:
+            (folder / rel).write_bytes(PassiveAssetGateTest.TTF)
+        (folder / "canvas-fonts" / "OFL.txt").write_text("licence\n", encoding="utf-8")
+        if exec_file:
+            os.chmod(folder / exec_file, 0o755)
+        report = real_report("clean")
+        report["analysis_completeness"].update(is_complete=False, status="partial", ledger_exceptions=[
+            {"outcome": "partial", "phase": "reference_resolution", "reason_code": "referenced_uninspected",
+             "message": "m", "path": "SKILL.md", "start_line": 3, "end_line": 3, "fatal": False}],
+            scope_exclusions=[{"outcome": "out_of_scope", "phase": "static", "reason_code": "binary_content",
+                               "message": "m", "path": rel, "start_line": None, "end_line": None, "fatal": False}
+                              for rel in PassiveAssetGateTest.FONTS])
+        self.scanner.report = report
+        return folder
+
+    def test_font_skill_is_review_through_adopt(self):
+        error = self.refused(self.font_skill())
+        self.assertEqual(error.result.verdict.verdict, "REVIEW")
+
+    def test_an_executable_bit_blocks_through_adopt(self):
+        error = self.refused(self.font_skill(exec_file="canvas-fonts/OFL.txt"))
+        self.assertEqual(error.result.verdict.verdict, "BLOCK")
+        self.assertEqual({f.rule for f in error.result.verdict.blocking}, {"structure.binary", "scanner.error"})
+        self.nothing_written()

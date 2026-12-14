@@ -17,6 +17,11 @@ installed anyway. Only when EVERY blocking finding is a SkillSpector issue (sour
 `skillspector.<id>`, a content category) of severity HIGH or lower. Never for CRITICAL (owner, 2026-12-12), our own
 structure/source/rule findings, or scanner errors, pins and partial scans. The floors above are unchanged: an override is a
 recorded, per-install exception, not a policy change.
+G4h P6' (owner, 2026-12-14; reverses R5 for exactly two own rule ids): skill-gate's `rule.reviewer_prose` HIGH
+(prompt_injection; visible steering prose outside SKILL.md and outside HTML comments) and `rule.secret_paths` HIGH
+(credential_access; a secret path on a script code line) are overridable, because the official anthropics/skills
+claude-api could otherwise never be installed. Every own CRITICAL rule and every other rule.*, structure.*, source.* and
+scanner-error finding stays never overridable.
 G4e E2 (owner decision): one more overridable shape, `scanner.obfuscated_text` HIGH (obfuscation, source skillspector).
 The adapter emits it when SkillSpector could not finish its obfuscated-instruction analysis of a file and skill-gate's
 own hidden-character check found nothing; that check does not redo the scanner's analysis, so the owner must read the
@@ -39,7 +44,9 @@ FLOOR_BLOCK_HIGH_CATEGORIES = frozenset(
     {"exfiltration", "credential_access", "remote_code_execution", "obfuscation", "scanner_unmapped"}
 )
 MAX_REVIEW_THRESHOLD = "MEDIUM"
-LIMIT_KEYS = ("max_files", "max_file_bytes", "max_total_bytes", "max_line_length", "max_download_bytes")
+# G4h P1b (owner, 2026-12-14): max_asset_total_bytes is the separate budget for verified passive assets (structure.py).
+LIMIT_KEYS = ("max_files", "max_file_bytes", "max_total_bytes", "max_line_length", "max_download_bytes",
+              "max_asset_total_bytes")
 
 _TOP_KEYS = {"version", "block", "review", "limits", "scanners", "disabled_rules", "audit"}
 MAX_HOST_MANAGED = 20
@@ -60,6 +67,9 @@ _SCANNER_RULE = re.compile(r"skillspector\.[A-Z][A-Z0-9]*(?:-[0-9]+)?")
 _NOT_OVERRIDABLE_CATEGORIES = FLOOR_BLOCK_CATEGORIES | {"scanner_partial", "structure"}
 # G4e E2: the adapter's finding for an `obfuscated_instruction_text` partial that passed the hidden-character check.
 OBFUSCATED_TEXT_RULE = "scanner.obfuscated_text"
+# G4h P6': the only own findings an override may cover: (rule id, category), severity exactly HIGH, source skill-gate.
+_OWN_SOURCE = "skill-gate"
+OWN_OVERRIDABLE = frozenset({("rule.reviewer_prose", "prompt_injection"), ("rule.secret_paths", "credential_access")})
 
 
 @dataclass(frozen=True)
@@ -235,6 +245,8 @@ def _overridable(finding: Finding) -> bool:
     if finding.rule == OBFUSCATED_TEXT_RULE:
         return (finding.source == _SCANNER_SOURCE and finding.category == "obfuscation"
                 and finding.severity == OVERRIDE_MAX_SEVERITY)
+    if finding.source == _OWN_SOURCE:
+        return (finding.rule, finding.category) in OWN_OVERRIDABLE and finding.severity == "HIGH"
     return (finding.source == _SCANNER_SOURCE
             and _SCANNER_RULE.fullmatch(finding.rule) is not None
             and finding.category not in _NOT_OVERRIDABLE_CATEGORIES
@@ -244,7 +256,8 @@ def _overridable(finding: Finding) -> bool:
 def override_blockers(findings: list[Finding], policy: dict) -> tuple[str, ...]:
     """Why an owner override is impossible for these findings; an empty tuple means it is allowed.
 
-    Allowed only for a BLOCK whose every blocking finding is a SkillSpector content issue of severity HIGH or lower.
+    Allowed only for a BLOCK whose every blocking finding is a SkillSpector content issue of severity HIGH or lower,
+    `scanner.obfuscated_text` HIGH, or one of the two own HIGH shapes in OWN_OVERRIDABLE (G4h P6').
     Fail closed: anything else (including a PASS or REVIEW verdict) returns at least one reason.
     """
     verdict = evaluate(findings, policy)

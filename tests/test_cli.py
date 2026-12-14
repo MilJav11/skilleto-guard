@@ -11,6 +11,12 @@ from tests.helpers import REPO, SHA, materialize, repo_tarball, skillspector_iss
 from tests.test_gate import GateTestCase
 
 
+# G4h H5: the override may now cover two own HIGH rules too, so the line no longer says "every blocking finding is a
+# scanner issue".
+OVERRIDE_LINE = ("owner override possible: every blocking finding is overridable (scanner issues HIGH or lower, "
+                 "scanner.obfuscated_text, or skill-gate's rule.reviewer_prose / rule.secret_paths HIGH)")
+
+
 class CliTest(GateTestCase):
     def run_cli(self, *argv, factory=None):
         out, err = io.StringIO(), io.StringIO()
@@ -156,11 +162,26 @@ class CliTest(GateTestCase):
         self.assertEqual((code, data["overridable"], data["override_blockers"]), (20, True, []))
         lines = err.splitlines()
         self.assertIn(f"token: {data['token']}", lines)
-        self.assertEqual(lines[-3:], [
+        self.assertEqual(lines[-4:], [
             "installation is refused: BLOCK",
-            "owner override possible: every blocking finding is a scanner issue (HIGH or lower); read them, then run:",
+            OVERRIDE_LINE,
+            "Override needs your review of 1 blocking and 0 other findings; read them all, then run:",
             f'skill-gate install owner/repo --skill clean --scope project --token {data["token"]} --override "<reason>"',
         ])
+
+    def test_override_counts_blocking_and_other_findings(self):
+        # G4h H5 (owner): the owner sees how much there is to read before the override command. Counts are the collapsed
+        # findings: blocking ones (verdict.blocking) and the REVIEW ones (MEDIUM and up, or a review category).
+        self.publish("clean")
+        self.scanner.report = skillspector_report(
+            [skillspector_issue("E2", "HIGH", file=f"f{n}.md") for n in range(3)] + [skillspector_issue("AS1", "HIGH")]
+            + [skillspector_issue("LP3", "MEDIUM", file=f"g{n}.md") for n in range(2)] + [skillspector_issue("OH1", "LOW")])
+        code, data, err = self.run_cli("check", "owner/repo", "--skill", "clean")
+        self.assertEqual((code, data["overridable"]), (20, True))
+        lines = err.splitlines()
+        self.assertEqual(lines[-4:-1], ["installation is refused: BLOCK", OVERRIDE_LINE,
+                                        "Override needs your review of 4 blocking and 2 other findings; read them all, then run:"])
+        self.assertTrue(lines[-1].startswith("skill-gate install owner/repo --skill clean"))
 
     def test_block_not_overridable_lists_the_reasons_and_no_token(self):
         from tests.helpers import skillspector_issue, skillspector_report
@@ -339,6 +360,8 @@ class AdoptCliTest(GateTestCase):
         code, data, err = self.run_cli("adopt", str(folder), "--project", str(self.project))
         self.assertEqual((code, data["verdict"], data["overridable"]), (20, "BLOCK", True))
         self.assertIn(f"skill-gate adopt {folder} --project {self.project} --token {data['token']} --override \"<reason>\"", err)
+        self.assertIn(OVERRIDE_LINE + "\nOverride needs your review of 1 blocking and 0 other findings; read them all, then run:\n"
+                      f"skill-gate adopt {folder}", err)
         code, record, err = self.run_cli("adopt", str(folder), "--project", str(self.project), "--token", data["token"],
                                          "--override", "docs example, reviewed by the owner")
         self.assertEqual((code, record["override"]["rules"]), (0, ["skillspector.E2"]))

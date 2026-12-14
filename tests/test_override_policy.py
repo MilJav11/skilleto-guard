@@ -2,7 +2,9 @@
 
 Owner decisions (2026-12-12): an override can install a BLOCK only if EVERY blocking finding is a SkillSpector issue
 (`source == "skillspector"`, rule `skillspector.<id>`) of severity HIGH or lower. CRITICAL scanner findings, structure.*,
-source.*, rule.*, scanner.error, scanner.unpinned and scanner.partial are never overridable."""
+source.*, rule.*, scanner.error, scanner.unpinned and scanner.partial are never overridable.
+G4h P6' (owner, 2026-12-14, reverses G4d R5 for two ids): skill-gate's `rule.reviewer_prose` HIGH (prompt_injection) and
+`rule.secret_paths` HIGH (credential_access) are overridable; every other own finding stays never overridable."""
 
 import unittest
 
@@ -65,8 +67,8 @@ class OverrideBlockersTest(unittest.TestCase):
             ours("structure.minified", "HIGH", "obfuscation"),
             ours("source.unsafe_archive", "CRITICAL", "structure"),
             ours("rule.hooks_network", "HIGH", "remote_code_execution"),
-            ours("rule.secret_paths", "HIGH", "credential_access"),
             ours("rule.curl_pipe_shell", "HIGH", "remote_code_execution"),
+            ours("rule.reviewer_prose_hidden", "CRITICAL", "prompt_injection"),
             Finding("scanner.error", "CRITICAL", "scanner_error", "m", source="skillspector"),
             Finding("scanner.unpinned", "CRITICAL", "scanner_error", "m", source="skillspector"),
         ]
@@ -170,9 +172,6 @@ class OverrideReasonTest(unittest.TestCase):
         self.assertEqual(OVERRIDE_REASON_FORBIDDEN, frozenset("$`\\;&|<>()"))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class ObfuscatedTextOverrideTest(unittest.TestCase):
     """G4e E2 (owner decision): a SkillSpector `obfuscated_instruction_text` partial whose files pass skill-gate's
@@ -210,3 +209,80 @@ class ObfuscatedTextOverrideTest(unittest.TestCase):
                 verdict = evaluate([finding], default_policy())
                 self.assertEqual(verdict.verdict, "BLOCK")
                 self.assertEqual(len(override_blockers([finding], default_policy())), 1)
+
+
+class OwnHighOverridableTest(unittest.TestCase):
+    """G4h P6': exactly two own (source skill-gate) rule ids, exactly at HIGH and in their own category, are overridable."""
+
+    def blockers(self, *findings):
+        return override_blockers(list(findings), default_policy())
+
+    def test_the_two_ids_at_high_are_overridable(self):
+        prose = ours("rule.reviewer_prose", "HIGH", "prompt_injection")
+        secret = ours("rule.secret_paths", "HIGH", "credential_access")
+        for findings in ([prose], [secret], [prose, secret], [prose, secret, scanner("E2"), scanner("LP3", "MEDIUM")]):
+            with self.subTest(findings=[f.rule for f in findings]):
+                self.assertEqual(evaluate(findings, default_policy()).verdict, "BLOCK")
+                self.assertEqual(self.blockers(*findings), ())
+
+    def test_the_two_ids_in_any_other_shape_are_not(self):
+        cases = [
+            ours("rule.reviewer_prose", "CRITICAL", "prompt_injection"),
+            ours("rule.secret_paths", "CRITICAL", "credential_access"),
+            ours("rule.reviewer_prose", "HIGH", "exfiltration"),
+            ours("rule.secret_paths", "HIGH", "prompt_injection"),
+            ours("rule.secret_paths", "HIGH", "scanner_error"),
+            Finding("rule.reviewer_prose", "HIGH", "prompt_injection", "m", source="skillspector"),
+            Finding("rule.secret_paths", "HIGH", "credential_access", "m", source="other"),
+            ours("rule.reviewer_prose_hidden", "CRITICAL", "prompt_injection"),
+            ours("rule.reviewer_prose_hidden", "HIGH", "prompt_injection"),
+            ours("rule.Reviewer_prose", "HIGH", "prompt_injection"),
+            ours("rule.reviewer_prose ", "HIGH", "prompt_injection"),
+        ]
+        for finding in cases:
+            with self.subTest(rule=finding.rule, severity=finding.severity, category=finding.category, source=finding.source):
+                self.assertEqual(evaluate([finding], default_policy()).verdict, "BLOCK")
+                reasons = self.blockers(finding)
+                self.assertEqual(len(reasons), 1, reasons)
+
+    def test_high_in_structure_is_not_even_when_a_stricter_policy_blocks_it(self):
+        policy = default_policy()
+        policy["block"]["high_in_categories"].append("structure")
+        for finding in (ours("rule.reviewer_prose", "HIGH", "structure"), ours("rule.secret_paths", "HIGH", "structure")):
+            with self.subTest(rule=finding.rule):
+                self.assertEqual(evaluate([finding], policy).verdict, "BLOCK")
+                self.assertEqual(len(override_blockers([finding], policy)), 1)
+
+    def test_medium_is_not_even_when_a_stricter_policy_blocks_it(self):
+        policy = default_policy()
+        policy["block"]["severities"] = ["MEDIUM", "HIGH", "CRITICAL"]
+        for finding in (ours("rule.reviewer_prose", "MEDIUM", "prompt_injection"),
+                        ours("rule.secret_paths", "MEDIUM", "credential_access")):
+            with self.subTest(rule=finding.rule):
+                self.assertEqual(evaluate([finding], policy).verdict, "BLOCK")
+                self.assertEqual(len(override_blockers([finding], policy)), 1)
+
+    def test_other_own_high_rules_are_not(self):
+        for finding in (ours("rule.exfiltration", "HIGH", "exfiltration"), ours("rule.pipe_to_shell", "HIGH", "remote_code_execution"),
+                        ours("rule.base64_exec", "HIGH", "obfuscation"), ours("rule.env_credential_network", "HIGH", "exfiltration"),
+                        ours("structure.minified", "HIGH", "obfuscation"), ours("source.x", "HIGH", "source")):
+            with self.subTest(rule=finding.rule):
+                self.assertEqual(len(self.blockers(finding)), 1)
+
+    def test_own_critical_rules_are_never_overridable(self):
+        for rule, category in (("rule.exfiltration", "exfiltration"), ("rule.pipe_to_shell", "remote_code_execution"),
+                               ("rule.eval_fetched", "remote_code_execution"), ("rule.base64_exec", "obfuscation"),
+                               ("rule.hooks_network", "remote_code_execution")):
+            with self.subTest(rule=rule):
+                self.assertEqual(len(self.blockers(ours(rule, "CRITICAL", category))), 1)
+
+    def test_a_mixed_set_lists_only_the_non_overridable_one(self):
+        reasons = self.blockers(ours("rule.reviewer_prose", "HIGH", "prompt_injection"),
+                                ours("rule.secret_paths", "HIGH", "credential_access"), scanner("E2"),
+                                ours("structure.binary", "CRITICAL", "structure"))
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("structure.binary", reasons[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

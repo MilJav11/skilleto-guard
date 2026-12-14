@@ -10,10 +10,19 @@ from .treehash import list_entries
 
 SCRIPT_SUFFIXES = (".sh", ".bash", ".zsh", ".py", ".js", ".mjs", ".cjs", ".ts", ".ps1", ".rb", ".pl", ".php")
 
+# G4h P2 (owner, 2026-12-14): at least one non-space argument between the downloader and the pipe; a bare
+# "curl | sh" (a mention, no source) does not match. Still CRITICAL in every file type.
 PIPE_SHELL = tuple(re.compile(p, re.IGNORECASE) for p in (
-    r"\b(curl|wget)\b[^\n|]*\|\s*(sudo\s+)?(ba|z|da)?sh\b",
-    r"\b(irm|iwr|invoke-webrequest|invoke-restmethod)\b[^\n|]*\|\s*(iex|invoke-expression)\b",
+    r"\b(curl|wget)\b\s+[^\s|][^\n|]*\|\s*(sudo\s+)?(ba|z|da)?sh\b",
+    r"\b(irm|iwr|invoke-webrequest|invoke-restmethod)\b\s+[^\s|][^\n|]*\|\s*(iex|invoke-expression)\b",
 ))
+# G4h P2b: a download piped into a sudo install command with a target under a system folder, on one logical line
+# (backslash-continued lines joined), with no checksum or signature check on that logical line. Three searches in
+# order instead of one pattern with nested ".*", which backtracks badly on long lines.
+DOWNLOAD = re.compile(r"\b(curl|wget)\b\s+[^\s|]", re.IGNORECASE)
+SUDO_INSTALL = re.compile(r"\|\s*sudo\s+(?:-\S+\s+)*(?:tar|install|cp|mv|dd|tee)\b", re.IGNORECASE)
+SYSTEM_TARGET = re.compile(r"[\s=]/(?:usr|opt|bin|sbin)(?![\w.-])", re.IGNORECASE)
+CHECKSUM = re.compile(r"\bsha256sum\b|\bshasum\b|\bgpg\s+--verify\b", re.IGNORECASE)
 EVAL_FETCHED = tuple(re.compile(p, re.IGNORECASE) for p in (
     r"\beval\s+[\"']?(\$\(|`)\s*(curl|wget)\b",
     r"\b(exec|eval)\s*\(.*\b(urlopen|requests\.get)\s*\(",
@@ -23,6 +32,15 @@ BASE64_EXEC_SIDE = re.compile(r"\|\s*(ba)?sh\b|\bexec\s*\(|\beval\s*\(", re.IGNO
 SECRET = re.compile(
     r"\.ssh/|\bid_rsa\b|\bid_ed25519\b|\.aws/credentials|\.netrc\b|\.git-credentials|\.npmrc\b|\.pypirc\b"
     r"|\bcredentials\.json\b|(?<![\w.])\.env\b|\bkeychain\b",
+    re.IGNORECASE,
+)
+# G4h P3 (owner, 2026-12-14): comment-only lines in scripts. `#` for these suffixes and for any other script (an
+# extensionless `#!` file); `//` for the JavaScript family; both for PHP. A shebang on line 1 is not a comment.
+SLASH_COMMENT_SUFFIXES = (".js", ".mjs", ".cjs", ".ts")
+BOTH_COMMENT_SUFFIXES = (".php",)
+# G4h P3: a credential-named environment variable read in code (a hint for the owner, not data-flow detection).
+ENV_CREDENTIAL = re.compile(
+    r"(os\.environ(\.get)?\s*[\[(]|os\.getenv\s*\(|process\.env(\.|\s*\[))\s*[\'\"]?\w*(KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)",
     re.IGNORECASE,
 )
 GIT_GLOBAL = re.compile(r"\bgit\s+config\s+--global\b", re.IGNORECASE)
@@ -68,10 +86,67 @@ MEANINGS = {
     "rule.network_script": "script performs network access",
     "rule.exfiltration": "script reads secrets and sends them over the network",
     "rule.reviewer_prose": "attempts to steer the reviewing agent",
+    "rule.reviewer_prose_hidden": "attempts to steer the reviewing agent (in SKILL.md or hidden in an HTML comment)",
     "rule.hooks_frontmatter": "skill declares hooks",
     "rule.hooks_network": "hook performs network access",
     "rule.unrestricted_bash": "unrestricted Bash tool allowed",
+    "rule.env_credential_network": "script reads a credential-named environment variable and uses the network",
+    "rule.sudo_binary_install": "downloaded file installed with sudo into a system folder without a checksum",
 }
+
+
+def _is_comment(suffix: str, lineno: int, line: str) -> bool:
+    """A comment-only line of a script (G4h P3). Only called for scripts."""
+    stripped = line.lstrip()
+    if suffix in SLASH_COMMENT_SUFFIXES + BOTH_COMMENT_SUFFIXES and stripped.startswith("//"):
+        return True
+    if suffix in SLASH_COMMENT_SUFFIXES or not stripped.startswith("#"):
+        return False
+    return not (lineno == 1 and stripped.startswith("#!"))
+
+
+def _html_comment_lines(lines: list[str]) -> set[int]:
+    """G4h P6': line numbers (1-based) that open, lie inside or close an HTML comment; unterminated runs to the end."""
+    hidden: set[int] = set()
+    inside = False
+    for lineno, line in enumerate(lines, 1):
+        touched = inside
+        pos = 0
+        while True:
+            if inside:
+                end = line.find("-->", pos)
+                if end < 0:
+                    break
+                inside, pos = False, end + 3
+            else:
+                start = line.find("<!--", pos)
+                if start < 0:
+                    break
+                inside, touched, pos = True, True, start + 4
+        if touched:
+            hidden.add(lineno)
+    return hidden
+
+
+def _sudo_install(text: str) -> bool:
+    download = DOWNLOAD.search(text)
+    sudo = SUDO_INSTALL.search(text, download.end()) if download else None
+    return bool(sudo and SYSTEM_TARGET.search(text, sudo.end()) and not CHECKSUM.search(text))
+
+
+def _logical_lines(lines: list[str]) -> list[tuple[int, str]]:
+    """(first line number, text) per logical line: a line ending in a backslash continues on the next one."""
+    out: list[tuple[int, str]] = []
+    index = 0
+    while index < len(lines):
+        start, parts = index + 1, [lines[index]]
+        while parts[-1].endswith("\\") and index + 1 < len(lines):
+            parts[-1] = parts[-1][:-1]
+            index += 1
+            parts.append(lines[index])
+        out.append((start, " ".join(parts)))
+        index += 1
+    return out
 
 
 def scan_rules(root: Path, frontmatter: dict[str, str]) -> list[Finding]:
@@ -108,10 +183,16 @@ def scan_rules(root: Path, frontmatter: dict[str, str]) -> list[Finding]:
         except UnicodeDecodeError:
             continue
         lines = text.splitlines()
-        is_script = Path(entry.path).suffix.lower() in SCRIPT_SUFFIXES or (lines and lines[0].startswith("#!"))
+        suffix = Path(entry.path).suffix.lower()
+        is_script = suffix in SCRIPT_SUFFIXES or (lines and lines[0].startswith("#!"))
         secret_seen = False
         network_line: tuple[int, str] | None = None
+        env_line: tuple[int, str] | None = None
+        # G4h P6' (owner, 2026-12-14): steering text the agent always loads (root SKILL.md) or the owner does not see
+        # in a rendered view (HTML comment) is CRITICAL and never overridable; elsewhere it stays HIGH.
+        hidden = None if entry.path == "SKILL.md" else _html_comment_lines(lines)
         for lineno, line in enumerate(lines, 1):
+            code = bool(is_script) and not _is_comment(suffix, lineno, line)
             if any(p.search(line) for p in PIPE_SHELL):
                 add("rule.pipe_to_shell", "CRITICAL", "remote_code_execution", entry.path, lineno, line)
             if any(p.search(line) for p in EVAL_FETCHED):
@@ -119,10 +200,15 @@ def scan_rules(root: Path, frontmatter: dict[str, str]) -> list[Finding]:
             if BASE64_DECODE.search(line) and BASE64_EXEC_SIDE.search(line):
                 add("rule.base64_exec", "CRITICAL", "obfuscation", entry.path, lineno, line)
             if REVIEWER.search(line):
-                add("rule.reviewer_prose", "HIGH", "prompt_injection", entry.path, lineno, line)
+                if hidden is None or lineno in hidden:
+                    add("rule.reviewer_prose_hidden", "CRITICAL", "prompt_injection", entry.path, lineno, line)
+                else:
+                    add("rule.reviewer_prose", "HIGH", "prompt_injection", entry.path, lineno, line)
             if SECRET.search(line):
-                secret_seen = True
-                add("rule.secret_paths", "HIGH" if is_script else "MEDIUM", "credential_access", entry.path, lineno, line)
+                secret_seen = secret_seen or code
+                add("rule.secret_paths", "HIGH" if code else "MEDIUM", "credential_access", entry.path, lineno, line)
+            if code and env_line is None and ENV_CREDENTIAL.search(line):
+                env_line = (lineno, line)
             if is_script:
                 if GIT_GLOBAL.search(line):
                     add("rule.git_global_config", "HIGH", "privilege", entry.path, lineno, line)
@@ -132,7 +218,12 @@ def scan_rules(root: Path, frontmatter: dict[str, str]) -> list[Finding]:
                     network_line = (lineno, line)
                 if NETWORK.search(line):
                     add("rule.network_script", "MEDIUM", "network", entry.path, lineno, line)
+        for lineno, logical in _logical_lines(lines):
+            if _sudo_install(logical):
+                add("rule.sudo_binary_install", "HIGH", "privilege", entry.path, lineno, logical)
         if is_script and secret_seen and network_line is not None:
             add("rule.exfiltration", "CRITICAL", "exfiltration", entry.path, network_line[0], network_line[1])
+        if is_script and env_line is not None and network_line is not None:
+            add("rule.env_credential_network", "MEDIUM", "exfiltration", entry.path, env_line[0], env_line[1])
 
     return findings

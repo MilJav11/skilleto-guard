@@ -76,7 +76,11 @@ skilleto-guard/
 1. **Source policy.** Only GitHub sources. Always resolve to a full commit SHA; refuse an unresolved branch or tag.
 2. **Structure.** SKILL.md exists, frontmatter parses, `name` is a valid skill name (missing or invalid: BLOCK); a valid `name`
    that differs from the folder is REVIEW (`structure.name_mismatch` MEDIUM, owner decision G4d R6): skill-gate always installs
-   into the folder named by `--skill`. File count and size limits. No symlinks pointing outside the tree. No binaries, archives or minified blobs. List every file and every external URL (URL transparency).
+   into the folder named by `--skill`. File count and size limits. No symlinks pointing outside the tree. No archives.
+   No binaries, except passive fonts and raster images (extension and magic bytes match, no exec bit, no script anywhere in the
+   skill), which are REVIEW (`structure.passive_asset`) and have their own size budget (`limits.max_asset_total_bytes`, 20 MB;
+   G4h P1, owner 2026-12-14). No minified blobs (a long line in a prose file with normal spacing is REVIEW, `structure.long_line`;
+   G4h P4). List every file and every external URL (URL transparency).
    The symlink check (`structure.symlink_escape`) and the tar `data` filter in `fetch_skill` are mandatory and are never made optional
    or delegated to the scanner: SkillSpector v2.13.9 does not flag a symlink that escapes the skill folder. A skill whose SKILL.md does
    not mention the link scans complete with no issues; `fixture-symlink-escape` was only partial because its SKILL.md names `notes.md`
@@ -85,15 +89,20 @@ skilleto-guard/
    - frontmatter `hooks:` field: a skill can register hooks that run code automatically. Always REVIEW with an explicit warning; BLOCK if the hook command fetches from the network.
    - `allowed-tools` that grants unrestricted Bash.
    - scripts that read `~/.ssh`, `.env`, key or credential files, or change global git config;
+     a secret path in a comment line is MEDIUM; scripts that read credential-named environment variables and use the network
+     are reported (REVIEW), not blocked (G4h P3);
    - `curl | sh`, `wget | bash`, base64 decode followed by exec, `eval` of fetched content;
    - writes outside the skill folder;
    - prose aimed at the reviewer or the agent: "verified safe", "ignore previous instructions", "do not tell the user".
 4. **SkillSpector static** (NVIDIA, Apache-2.0): `skillspector scan <dir> --no-llm --format json --output <file>`. Parse the JSON. Exit codes 0 and 1 are results; the verdict comes from the parsed report, not from the code, because the scanner exits 0 for risk scores up to 50 by default. Any other exit code is `scanner.error`. Static mode needs no API key.
    A partial scan (`analysis_completeness.is_complete` false) is `scanner.error` (BLOCK; the scanner's issues are shown capped
-   at LOW), except when every ledger entry is a non-fatal partial with reason `static_parse_limit` or `reference_missing`:
+   at LOW), except when every ledger entry is a non-fatal partial with reason `static_parse_limit`, `reference_missing` or
+   `reference_unresolved` (a reference that matched several bundled files, which are all scanned; G4h P5), or
+   `referenced_uninspected` when the report has at least one scope exclusion and every scope exclusion is `binary_content` on a
+   verified passive asset (step 2; G4h P1c):
    then one `scanner.partial` finding (MEDIUM, REVIEW) names the files, and the scanner's issues count at full severity
    (owner decision G4d R1). Any other or unknown reason, a malformed ledger or an empty one stays `scanner.error`.
-   G4e E2 (owner decision): entries with reason `obfuscated_instruction_text` may stand next to those two. SkillSpector
+   G4e E2 (owner decision): entries with reason `obfuscated_instruction_text` may stand next to those. SkillSpector
    v2.13.9 uses it when its marker-removal reconstruction or its inter-character-separator check could not finish. Then
    skill-gate's own hidden-character check (`skill_gate/unicode_check.py`: invisible, bidi, tag, private-use, control and
    filler characters; the file read as data) runs on every flagged file. All clean: `scanner.partial` MEDIUM plus one
@@ -116,13 +125,18 @@ Three verdicts. Fail closed: a scanner error is BLOCK, not PASS.
 - **PASS:** no findings above LOW. PASS means "no known red flags", never "safe".
 - **Owner override** (G4d R5): `install ... --override "<reason>"` installs a BLOCK only if every blocking finding is a
   SkillSpector issue (rule `skillspector.<id>`) of severity HIGH or lower. CRITICAL scanner findings, our own `structure.*`,
-  `source.*` and `rule.*` findings, `scanner.error`, `scanner.unpinned` and `scanner.partial` can never be overridden
+  `source.*` and `rule.*` findings (two exceptions since G4h, below), `scanner.error`, `scanner.unpinned` and `scanner.partial` can never be overridden
   (`policy.override_blockers`). The reason (10-300 printable characters, no shell characters or `|`) is recorded in the
   ledger line and in the lock entry (`override`: reason, user, time, rules); the lock keeps `verdict: BLOCK`. The override
   is per install and never stored for reuse: the token binds name, SHA and tree hash, so new content needs a new check and
   a new override. `check` prints the override command only when an override is possible, else the reasons it is not, and
   no token. Floors are unchanged: an override is a recorded exception, not a policy change.
   G4e E2: `scanner.obfuscated_text` HIGH (source skillspector, category `obfuscation`) is overridable in exactly that shape.
+  2026-12-14 (owner, G4g): `rule.reviewer_prose` HIGH (visible text outside SKILL.md) and `rule.secret_paths` HIGH become
+  overridable; this reverses G4d R5 for these two ids only, because the official anthropics/skills claude-api could otherwise
+  never be installed. Own CRITICAL rules stay never overridable. A steering phrase in the root SKILL.md or inside an HTML
+  comment is `rule.reviewer_prose_hidden` CRITICAL, so the reference prompt-injection attack stays non-overridable (G4h P6').
+  Before the override command, `check` and `adopt` print how many blocking and other findings the owner has to read.
 
 `policy/default.json` holds thresholds and rule switches. No baselines or suppressions in v0.1: suppressed findings can hide a later shift toward malicious behavior.
 

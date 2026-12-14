@@ -275,7 +275,8 @@ def _check_folder(folder: Path, name: str, rt: Runtime, scan_key: str) -> tuple[
         workdir.mkdir(parents=True)
         result = run_skillspector(folder, spector["command"], spector["timeout_seconds"], rt.scanner_runner, workdir,
                                  spector["pin"], rt.scanner_identity,
-                                 hidden_text=lambda rel: hidden_text_problem(folder, rel, rt.policy["limits"]["max_file_bytes"]))
+                                 hidden_text=lambda rel: hidden_text_problem(folder, rel, rt.policy["limits"]["max_file_bytes"]),
+                                 is_passive_asset=lambda rel: rel in report.assets)
         findings.extend(result.findings)
         scanners = [result.scanner]
     return findings, digest, files, urls, scanners, skill_name

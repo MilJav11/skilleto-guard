@@ -55,12 +55,23 @@ class PolicyValidationTest(TempDirTest):
         self._invalid(lambda p: p["limits"].update(max_files=0))
         self._invalid(lambda p: p["limits"].update(max_files=True))
         self._invalid(lambda p: p["limits"].update(max_files="5"))
+        # G4h P1b: the passive-asset budget is a required positive integer limit.
+        self._invalid(lambda p: p["limits"].pop("max_asset_total_bytes"))
+        self._invalid(lambda p: p["limits"].update(max_asset_total_bytes=0))
+        self._invalid(lambda p: p["limits"].update(max_asset_total_bytes=-1))
+        self._invalid(lambda p: p["limits"].update(max_asset_total_bytes=True))
+        self._invalid(lambda p: p["limits"].update(max_asset_total_bytes="20971520"))
+        self._invalid(lambda p: p["limits"].update(max_asset_total_bytes=1.5))
         self._invalid(lambda p: p["block"].update(severities=["FATAL", "CRITICAL"]))
         self._invalid(lambda p: p["scanners"]["skillspector"].update(required="yes"))
         self._invalid(lambda p: p["scanners"]["skillspector"].update(command="skillspector --evil"))
         self._invalid(lambda p: p["scanners"]["skillspector"].update(command="-x"))
         self._invalid(lambda p: p["scanners"].update(other={}))
         self._invalid(lambda p: p["review"].update(categories=["nope"]))
+
+    def test_default_asset_budget_is_20_mb(self):
+        self.assertEqual(default_policy()["limits"]["max_asset_total_bytes"], 20971520)
+        self.assertEqual(default_policy()["limits"]["max_total_bytes"], 5242880)
 
     def test_stricter_policy_is_allowed(self):
         policy = default_policy()

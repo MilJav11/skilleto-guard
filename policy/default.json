@@ -21,7 +21,8 @@
     "max_file_bytes": 524288,
     "max_total_bytes": 5242880,
     "max_line_length": 5000,
-    "max_download_bytes": 52428800
+    "max_download_bytes": 52428800,
+    "max_asset_total_bytes": 20971520
   },
   "scanners": {
     "skillspector": {

@@ -508,3 +508,91 @@ class RadarCliTest(RadarCase):
         self.assertEqual(parser_defaults.seen, str(root / "radar" / "seen.json"))
         self.assertEqual(parser_defaults.out_dir, str(root / "reports"))
         self.assertEqual(parser_defaults.project, ".")
+
+
+class ReadDescriptionHeadTest(GateTestCase):
+    """G4h H6 (owner, 2026-12-14): read_description reads only the first 65536 bytes of SKILL.md, so a large SKILL.md
+    (claude-api: 114,980 B) still shows its frontmatter description. A multi-byte character cut at the 65536-byte
+    boundary is dropped, not an error. Invalid UTF-8 inside the first 65536 bytes is still None, and a frontmatter
+    that does not close inside them is None (nothing beyond 65536 bytes is read)."""
+
+    def folder(self, data, name="s"):
+        return write_tree(self.tmp / "q" / name, {"SKILL.md": data})
+
+    def test_a_large_skill_md_shows_its_description(self):
+        text = skill_md("big", description="Build apps with the API.") + "body line\n" * 12000
+        self.assertGreater(len(text.encode()), 114980)
+        self.assertEqual(read_description(self.folder(text)), "Build apps with the API.")
+
+    def test_exactly_65536_bytes_and_one_more(self):
+        head = skill_md("s", description="Edge.").encode()
+        for size in (65536, 65537):
+            with self.subTest(size=size):
+                self.assertEqual(read_description(self.folder(head + b"x" * (size - len(head)), f"s{size}")), "Edge.")
+
+    def test_a_character_cut_at_the_boundary(self):
+        head = skill_md("s", description="Cut.").encode()
+        for char in ("é", "€", "\U0001f600"):
+            encoded = char.encode()
+            for offset in range(1, len(encoded)):
+                with self.subTest(char=char, offset=offset):
+                    # the character starts `offset` bytes before the boundary, so the cut falls inside it
+                    data = head + b"y" * (65536 - offset - len(head)) + encoded + b"tail" * 10
+                    self.assertEqual(len(data[:65536]), 65536)
+                    self.assertEqual(read_description(self.folder(data, f"c{ord(char)}-{offset}")), "Cut.")
+
+    def test_invalid_utf8_inside_the_head_is_none(self):
+        head = skill_md("s", description="Bad.").encode()
+        self.assertIsNone(read_description(self.folder(head + b"\xff\xfe" + b"z" * 70000, "inv")))
+        self.assertIsNone(read_description(self.folder(head + b"z" * 65000 + b"\xff" + b"z" * 1000, "inv2")))
+
+    def test_a_short_file_with_a_bad_last_byte_is_none(self):
+        head = skill_md("s", description="Short.").encode()
+        self.assertIsNone(read_description(self.folder(head + b"z" * 10 + b"\xc3", "short")))
+
+    def test_byte_65537_is_never_read(self):
+        # The closing "---" ends exactly at byte 65537: with 65536 bytes the frontmatter is still open.
+        start = "---\nname: s\ndescription: Edge.\n"
+        filler = 65537 - len(start) - len("\n---")
+        text = start + "k: " + "v" * (filler - 3) + "\n---"
+        self.assertEqual(len(text.encode()), 65537)
+        self.assertIsNone(read_description(self.folder(text, "edge")))
+
+    def test_frontmatter_closing_after_the_head_is_none(self):
+        text = "---\nname: s\ndescription: Late.\n" + "k: v\n" * 14000 + "---\n"
+        self.assertGreater(len(text.encode()), 65536)
+        self.assertIsNone(read_description(self.folder(text, "late")))
+
+
+class DigestRuleCountsTest(RadarCase):
+    """G4h H6 (owner, 2026-12-14): each group line names the per-rule counts inside the group, so "exfiltration: 21
+    findings" can no longer be read as 21 hits of one rule. Format:
+    "<category>: <n> finding(s) (<rule> x<k>, <rule> x<k>, ...); top: <rule> (<severity>) at <where>: <message>",
+    rules in the order they first appear in the group (most severe first), at most 5 rules, then ", +<m> more rules"."""
+
+    def group_lines(self, report):
+        self.publish_many("clean")
+        self.scanner.report = report
+        path, result = self.run_it()
+        card = self.card(self.digest(path), "clean")
+        return [line for line in card.splitlines() if line.startswith("  - ")], result
+
+    def test_counts_per_rule(self):
+        lines, result = self.group_lines(skillspector_report(
+            [skillspector_issue("E3", "HIGH", file=f"a{n}.md") for n in range(3)]
+            + [skillspector_issue("E1", "MEDIUM", file=f"b{n}.md") for n in range(2)]))
+        self.assertEqual(len(lines), 1)
+        self.assertIn("exfiltration: 5 findings (skillspector.E3 x3, skillspector.E1 x2); top: skillspector.E3 (HIGH) at a0.md",
+                      lines[0])
+
+    def test_single_rule_and_single_finding(self):
+        lines, _ = self.group_lines(skillspector_report([skillspector_issue("P1", "HIGH")]))
+        self.assertIn("prompt_injection: 1 finding (skillspector.P1 x1); top: skillspector.P1 (HIGH)", lines[0])
+
+    def test_at_most_five_rules_are_named(self):
+        ids = [f"ZZ{n}" for n in range(1, 8)]  # unknown ids: all scanner_unmapped
+        lines, _ = self.group_lines(skillspector_report([skillspector_issue(i, "HIGH", file=f"{i}.md") for i in ids]))
+        line = lines[0]
+        self.assertIn("scanner_unmapped: 7 findings (skillspector.ZZ1 x1, ", line)
+        self.assertEqual(line.count(" x1"), 5)
+        self.assertIn(", +2 more rules); top: ", line)

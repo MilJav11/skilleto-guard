@@ -1002,3 +1002,186 @@ reads `ANTHROPIC_API_KEY` and posts to the API, and gets no finding. The new MED
 - explain every difference.
 
 Then stop at the G4h checkpoint.
+
+## Status after G4h (2026-12-14, not committed; waiting for the owner's OK)
+
+Branch `agent/20261212-093927`, base `7d56c64`. Tests: **789 OK, 3 skipped** (was 690). Real-scanner tests
+(`SKILL_GATE_REAL_SCANNER=1`, `unshare -rn`): 3/3 OK at clean `7d56c64` before any change, and 3/3 OK at the end.
+
+**Who wrote what.** Owner instruction in this session: "Policy, floors, override and own-rule logic are yours". So, deviating
+from the task text (which gave `rules.py` to Mistral), Claude wrote `rules.py` (P2, P2b, P3, P6' rules part), `policy.py`
+(limit key, `_overridable`) and `policy/default.json`. Mistral wrote `scanners.py`, `structure.py`, `gate.py`, `cli.py` and
+`radar.py`: **7 runs, all exit 0, all passed review without a Claude fix** (`g4h-p5-a`, `g4h-p1ab-a`, `g4h-p1c-a`, `g4h-p4-a`,
+`g4h-h5-cli-a`, `g4h-h6-desc-a`, `g4h-h6-digest-a`; logs in `/tmp/skilleto-guard-executor/`). Specs and failing tests came first
+in every case.
+
+**H1.**
+- P2: `pipe_to_shell` needs a non-space argument after curl/wget/irm/iwr. All 9 owner strings tested, plus `curl"u"|sh` and `iwr"u"|iex`
+  (they kill the `\s+`->`\s*` mutant).
+- P5: `reference_unresolved` added to `PARTIAL_ALLOWED_REASONS`.
+- P2b built: `rule.sudo_binary_install` HIGH, category `privilege` (REVIEW).
+  - ~25 lines.
+  - A false-positive scan of the 14 calibration skills found exactly one hit, the target `shared/anthropic-cli.md:23-24`.
+  - Detection runs on backslash-joined logical lines with three linear searches: downloader, then
+    `| sudo [flags] tar|install|cp|mv|dd|tee`, then a target under `/usr` `/opt` `/bin` `/sbin`. No `sha256sum` / `shasum` /
+    `gpg --verify` may appear on the logical line.
+  - The first version (one pattern with nested `.*`) hung for >120 s on a 500 KB line, so it was rewritten before any commit.
+  - Order decision: P2b came before P6', and P6' is exactly two ids, so P2b is REVIEW, not an overridable BLOCK (owner question 1).
+  - Self-review fix after the H8 run: joining continued lines was quadratic (~3 s for 50,000 continued lines); now a list join
+    (0.01 s), with a timing test. Same output, so the H8 results stay valid.
+**H2.**
+- P1a/b: `structure.passive_asset` MEDIUM.
+  - Signature by extension, checked case-insensitively.
+  - The skill must have no script suffix (files and symlinks), no `#!` file, no executable bit and no unreadable file.
+  - A text-decodable asset is still text-scanned.
+  - Budget `limits.max_asset_total_bytes` = 20971520 is required by `validate_policy`. Over it: `structure.assets_too_large` CRITICAL.
+  - Asset bytes do not count toward `max_total_bytes`. `max_file_bytes` still applies.
+  - `StructureReport.assets` is the single classifier. `gate.py` passes `rel in report.assets` to the scanner.
+- P1c: `referenced_uninspected` is allowed (R1 path and E2 path) only if `scope_exclusions` is a non-empty list, and every entry is
+  `binary_content` on a path where the callback returns exactly `True`.
+- SkillSpector evidence (read-only grep of `~/tools/skillspector`, HEAD = pinned `9af0123...`), three emitters:
+  - `build_context.py:3135`: a reference whose target is uninspected (path = referencing file; the canvas-design case);
+  - `build_context.py:1762`: a referenced excluded artifact (path = artifact);
+  - `bundled_execution_surface.py:2046-2062`: plugin-manifest hook paths.
+
+  The decision rests on the exclusions plus the no-script condition, so the third emitter cannot point at a script in the skill.
+**H3.**
+- P3: secret paths on comment-only lines are MEDIUM and do not feed `rule.exfiltration`.
+  - Comment marker `#` for sh/bash/zsh/py/rb/pl/ps1, for other `#!` files and for php; `//` for js/mjs/cjs/ts and php.
+  - A shebang on line 1 is code.
+- New `rule.env_credential_network` MEDIUM (exfiltration). It needs a code line plus network in the same script. One finding per
+  file, at the first read.
+- Changed on purpose:
+  - `test_noisy_legit_fixture_is_only_network` was renamed to `..._is_only_medium` and now expects the note;
+  - `test_noisy_legit_findings_are_grouped` now expects the groups `["exfiltration", "network"]`, still REVIEW.
+  - No other test used the fixture in a way that broke.
+**H4.** P4 adds `structure.long_line` MEDIUM (category `structure`) in `.md`, `.markdown` and `.txt` files, when
+`whitespace * 10 >= length`.
+- At most one per file. The scan continues after it, so a later blob in the same file is still `structure.minified` HIGH.
+- The first minified line still ends the file's scan.
+
+**H5.**
+- P6' in `rules.py`: `rule.reviewer_prose_hidden` CRITICAL for the root `SKILL.md`, and for lines that open, lie inside or close an
+  HTML comment (unterminated to the end of the file). It is a linear line state machine.
+- P6' in `policy.py::_overridable`: source `skill-gate` with exactly
+  (`rule.reviewer_prose`, `prompt_injection`) or (`rule.secret_paths`, `credential_access`), at severity exactly HIGH.
+  Not at MEDIUM even under a stricter policy, and not in another category.
+- `injection` and `script-exfil` stay non-overridable. Tested with the FakeScanner and with the real v2.13.9 captures.
+- Override output (`check` and `adopt`), before the command:
+  - "owner override possible: every blocking finding is overridable (scanner issues HIGH or lower, scanner.obfuscated_text, or
+    skill-gate's rule.reviewer_prose / rule.secret_paths HIGH)";
+  - "Override needs your review of N blocking and M other findings; read them all, then run:".
+
+  Counts are the collapsed findings, and M = the REVIEW reasons. The `install --override` success line is unchanged.
+- Tests changed on purpose: `test_injection_fixture` (now `_hidden` CRITICAL), `test_our_own_findings_are_never_overridable`
+  (drops `rule.secret_paths` HIGH, gains `rule.reviewer_prose_hidden` CRITICAL), and the two CLI override-text assertions.
+**H6.**
+- `read_description` reads at most 65536 bytes. A multi-byte character cut at the end is dropped (1-3 bytes). Invalid UTF-8
+  elsewhere still gives None.
+- Group lines read `<cat>: N findings (<rule> xK, ...; at most 5, "+M more rules"); top: ...`.
+
+**Mutation checks** (on copies outside the repo; runner and mutant lists in
+`~/tools/skill-gate-calibration/2026-12-14-g4h/mutations/`): 141 mutants. **139 killed, 2 equivalent**:
+- P1c: removing the `is_passive_asset is None` guard (calling `None` raises, `except` returns False);
+- P6': the own-source branch falling through to the scanner branch (that branch requires source `skillspector`).
+
+Eight test cases were added after a mutant survived: `iwr"u"|iex`, an unreadable file during the asset check, non-iterable
+`scope_exclusions` (5, True), a 9-in-95 whitespace line, a second minified line, MEDIUM own findings under a stricter policy, the
+byte-65537 frontmatter and a short file with a bad last byte. Per area:
+| Area | Mutants | Killed |
+|---|---|---|
+| P2 / P2b | 28 | 28 |
+| P5 | 1 | 1 |
+| P1a/b | 24 | 24 (one re-run on the adopt path) |
+| P1c | 13 | 12 (+1 equivalent) |
+| P3 | 26 | 26 |
+| P4 | 14 | 14 |
+| P6' rules + policy | 20 | 19 (+1 equivalent) |
+| CLI counts | 5 | 5 |
+| H6 radar | 10 | 10 |
+
+**H8 calibration** (`~/tools/skill-gate-calibration/2026-12-14-g4h/`).
+- Setup: archives from `2026-12-12/dl`, a new `XDG_CACHE_HOME`, `unshare -rn`, the 14 invocations of G4g. 3 min 7 s.
+- Executable bits were removed from the cache afterwards (12 files).
+- Before = `2026-12-14-g4g/out`. `*` = overridable BLOCK. The tree hash is identical for all 14.
+- Table script: `scripts/compare.py <g4g/out> <g4h/out>`; the P2b false-positive scan: `scripts/p2b_fp_scan.py <skill dir>`.
+
+| Skill | Before (G4g) | After (G4h) | Blocking | REVIEW findings | What changed |
+|---|---|---|---|---|---|
+| canvas-design | BLOCK | **REVIEW** | 56 -> 0 | 0 -> 55 | 54 x `structure.binary` -> `structure.passive_asset`; `total_too_large` gone; `scanner.error` -> `scanner.partial` (P1c) |
+| claude-api | BLOCK | **BLOCK\*** | 13 -> 29 | 11 -> 68 | pipe gone (P2), exfiltration gone and 3 secret_paths -> MEDIUM (P3), 3 minified -> long_line (P4), `scanner.error` -> partial (P5) so 22 scanner issues return at full severity + 3 `scanner.obfuscated_text`; + `rule.sudo_binary_install` HIGH (REVIEW), + env note MEDIUM |
+| frontend-design | REVIEW | REVIEW | 0 | 1 | none |
+| skill-creator | BLOCK\* | BLOCK\* | 4 | 6 | none |
+| webapp-testing | REVIEW | REVIEW | 0 | 4 | none |
+| brainstorming | REVIEW | REVIEW | 0 | 5 -> 6 | + `rule.env_credential_network` MEDIUM (`process.env.BRAINSTORM_TOKEN_FILE`) |
+| systematic-debugging | BLOCK\* | BLOCK\* | 3 | 3 | none |
+| writing-skills | BLOCK\* | BLOCK\* | 6 | 2 | none |
+| caveman (no `--path`) | exit 30 | exit 30 | - | - | none (ambiguous name) |
+| caveman `skills/caveman` | PASS | PASS | 0 | 0 | none |
+| caveman `plugins/.../caveman` | PASS | PASS | 0 | 0 | none |
+| find-skills | REVIEW | REVIEW | 0 | 1 | none |
+| grill-me | PASS | PASS | 0 | 0 | none |
+| react-best-practices | BLOCK\* | BLOCK\* | 1 | 6 | none |
+
+Comparison with the G4g what-if:
+- It matches in every verdict and `overridable` flag.
+- claude-api has 29 blockers: 22 scanner + 3 `scanner.obfuscated_text` + 3 `rule.reviewer_prose` + 1 `rule.secret_paths`
+  (`prefix_diff.py:1392`), the number the what-if predicted.
+- Differences, all explained by G4h additions the what-if did not model:
+  - `rule.sudo_binary_install` (P2b) on claude-api;
+  - the env note sits on `drop_block_probe.py:452` (a code line);
+  - `latency_probe.py` still gets no env note (the name is in a loop variable; see H7).
+- The CLI prints "Override needs your review of 29 blocking and 68 other findings". The owner's example said 16; 68 is the
+  real REVIEW count (MEDIUM and up).
+
+**DESIGN applied** (G4h-approved texts only):
+- 4.1 step 2: passive assets, asset budget, long prose lines;
+- 4.1 step 3: comment-line secrets and the env note;
+- 4.1 step 4: `reference_unresolved`, `referenced_uninspected` under the P1c condition, "next to those";
+- 4.2: the dated P6' reversal, `rule.reviewer_prose_hidden`, the count line, and "(two exceptions since G4h, below)".
+
+Proposed, NOT applied, for 4.1 step 3: "a download piped into `sudo tar|install|cp|mv|dd|tee` with a target under /usr, /opt,
+/bin or /sbin and no checksum or signature check on the same logical line is HIGH `privilege` (REVIEW; G4h P2b)".
+
+**H7 README text (Slovak, proposal; the README is not changed):**
+> **Čo skill-gate nezachytí: prístupové údaje z prostredia odoslané po sieti.** Ani pravidlá skill-gate, ani SkillSpector
+> v statickom režime nesledujú, kam dáta tečú. Skript, ktorý si prečíta kľúč z premennej prostredia a pošle ho po sieti, preto
+> nemusí dostať žiadny nález. Príklad: oficiálny skill `claude-api` (anthropics/skills) obsahuje
+> `shared/latency-optimization/latency_probe.py`, ktorý číta `ANTHROPIC_API_KEY` a volá API, a nedostane žiadny nález.
+> Pravidlo `rule.env_credential_network` (MEDIUM, REVIEW) je len upozornenie, nie detekcia. Zachytí iba priame čítanie premennej,
+> ktorej meno obsahuje KEY, TOKEN, SECRET, PASSWORD alebo CREDENTIAL, a to len v skripte, ktorý používa sieť. Meno uložené
+> v premennej nezachytí. Skripty v skille s verdiktom REVIEW si preto vždy prečítaj sám.
+
+**Adopt path:** the cache copy keeps file modes (`copytree`/`copy2`). Two adopt tests show that the font skill is REVIEW
+and that an exec bit makes it BLOCK. Pre-existing: the tree hash does not include file modes (`treehash.py`), so a `chmod +x`
+after `check` does not invalidate the token (owner question 7).
+
+**Not verified:**
+- Online behaviour: everything ran offline from the stored archives.
+- P1c on a real report from the second and third emitter: only the canvas-design shape was seen live; the others are covered by
+  synthetic tests.
+- Font and image parser exposure in whatever renderer the agent uses.
+- That `.otf` files with TrueType outlines (`00 01 00 00`) occur in real skills. They stay BLOCK (signature mismatch).
+- The installed copy `~/.local/share/skill-gate` is older (no radar, no G4h). An owner-edited runtime policy without
+  `max_asset_total_bytes` fails closed with "invalid policy" once the new code is installed. `install.sh` replaces the
+  policy file together with the code.
+
+**Owner questions (recommended default first):**
+1. P2b stays HIGH `privilege` = REVIEW. Alternative: a blocking category plus a third id in `OWN_OVERRIDABLE` (overridable BLOCK).
+   **Default: keep REVIEW** (P6' stays exactly two ids; scanner TM2 on the same lines is also privilege).
+2. `curl ... \` + newline + `| sh` evades `rule.pipe_to_shell` (it checks physical lines; P2b already joins continuations).
+   **Default: yes, a small follow-up in `rules.py`**: apply `PIPE_SHELL` to logical lines too, with tests.
+3. Pre-existing slowness: `PIPE_SHELL` takes ~100 s on one 490 KB line of `curl a curl a ...` (the pre-G4h pattern took the same
+   101 s). The gate does not fail open, it is only slow. **Default: a separate follow-up** with a linear matcher and a timing test.
+4. Apply the P2b DESIGN 4.1 step 3 sentence above. **Default: yes.**
+5. Approve the H7 README text above. **Default: yes, as written.**
+6. Update the installed runtime with `install.sh` from this checkout after the commit. **Default: yes.**
+7. File modes in the tree hash: P1 relies on "no exec bit" at check time, but a later `chmod` does not change the hash or
+   the token. **Default: no change now.** Adding modes would change every stored tree hash, so `audit` would flag all
+   installed skills. Record it as a known limit (an agent that can `chmod` can also write files).
+
+Minor notes:
+- The two timing tests use a 2.0 s wall-clock limit and could be flaky on a very slow machine.
+- The digest line keeps the finding count and the "top:" part around the owner's "e.g." format.
+- The H8 run came before the `_logical_lines` refactor; the output is identical.
+- `docs/G1-skill-gate.md:17` ("no overrides") has been stale since G4d. It is a historical phase doc and was not changed.
