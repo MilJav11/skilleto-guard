@@ -112,7 +112,7 @@ skilleto-guard/
    hidden-character check does not redo the scanner's analysis; the owner reads the file. Any problem: `scanner.error`.
 5. **skills.sh audits** (optional, network): if the skill is listed, read the Snyk, Socket and Gen Agent Trust Hub verdicts. A Fail escalates to at least HIGH. A failed lookup is a warning, never a pass.
 6. **Deep pass** (opt-in flag `--deep`, needs the owner's OK each time): SkillSpector with LLM passes, provider `claude_cli` (uses the local Claude login, no key). Only at approval time, only for a candidate the owner is seriously considering.
-7. **Second opinion** (opt-in, evaluated in G5 only): Cisco AI Defense `skill-scanner` static mode. Add only if it catches something SkillSpector misses on our fixtures.
+7. **Second opinion** (opt-in, evaluated after v0.1; owner 2026-12-14): Cisco AI Defense `skill-scanner` static mode. Add only if it catches something SkillSpector misses on our fixtures.
 
 Not used by default: Snyk agent-scan, because it sends skill content to Snyk. Acceptable for public skills, never for the owner's private skills.
 
@@ -186,7 +186,7 @@ Add skill folders, `policy/` and `hooks/` to the protected paths of `tool/execut
 
 ### Codex, Gemini CLI, OpenCode
 
-SKILL.md and `skill-gate` work there, but host enforcement (hooks, permission prompt) exists only for Claude Code in v0.1. Document it.
+SKILL.md and `skill-gate` work there, but host enforcement (hooks, permission prompt) exists only for Claude Code in v0.1. The other tools' skill folders and hook models were checked against their official docs on 2026-12-14 (`docs/G2-host-capabilities.md`); none of them documents a working hook-level `ask` (Codex: parsed but unsupported; Gemini: not listed; OpenCode: hook blocking not documented), so an adapter there would rely on their rule, policy or permission engines. Document it. (G5a, owner 2026-12-14)
 
 ## 6. Radar mode
 
@@ -233,7 +233,7 @@ Carry over the decisions from the earlier skilleto-lean draft:
 | G2 | Enforcement: PreToolUse hook, settings template, SessionStart audit; tests that pipe tool-call JSON into the hook. |
 | G3 | Judgment layer rewritten around `skill-gate`; behavioral scenarios (section 10). |
 | G4 | Radar and `try`. |
-| G5 | Evaluate deep pass and Cisco scanner on fixtures; docs; v0.1.0; public/private decision. |
+| G5 | Docs; v0.1.0; public/private decision. Evaluating the deep pass and the Cisco scanner on fixtures moved to after v0.1 (owner, 2026-12-14): it needs an install and paid LLM calls. |
 
 Delegation: code tasks of about 200 lines go to Mistral with failing tests first. The hook script and the policy evaluator are security-critical: Claude reviews them line by line and may write them itself, recording why.
 
