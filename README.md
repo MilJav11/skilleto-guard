@@ -1,5 +1,7 @@
 # skilleto-guard
 
+**English** | [Slovenčina](README.sk.md)
+
 **One safe path for getting new skills into an AI coding agent.** The project is `skilleto-guard`; the command it gives you is
 `skill-gate`. It downloads a skill into quarantine, scans it, applies a fixed policy and installs it only after you approve. In
 Claude Code, hooks and permission rules block the usual other routes. Judgment stays in a short `SKILL.md`; enforcement lives in
