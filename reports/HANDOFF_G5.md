@@ -1034,3 +1034,11 @@ ones in its table.
 
 Dropped for time: L7 `audit`. It is covered by the test suite. Any result that differs from the table is reported, not
 tuned away. Record the results in a "Live test G5c" section of this file.
+
+## Release v0.1.0 published and live-tested (2026-12-15)
+
+`main` and the tag `v0.1.0` are on origin at `b4a4e31` (pin commit P; the installer downloads `44f3e7e`, commit R). The
+repository is public and the release has `install.sh` and `SHA256SUMS`. The download test (R6) and the shortened live test
+(R7) passed with every expected decision. Report: `reports/G5c-release-live-test.md`. Its backlog for v0.1.1 (not done):
+the README wording about partial scans (EN line 137, SK line 138), the `install.sh` header wording, and an optional
+wrong-order uninstall test. The owner's own runtime is older than R and is updated from the verified asset.

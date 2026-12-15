@@ -1,8 +1,9 @@
 # G5c final live test: the released v0.1.0 runtime (the owner runs it)
 
-Status: prepared by Claude on 2026-12-14 and not run yet. It runs after the release, with the runtime that the
-download test (HANDOFF_G5, "Release commands", R6) installed into a temporary HOME. Every command below uses the
-network, so it runs only after the owner's go. No `--deep`.
+Status: prepared by Claude on 2026-12-14; run by the owner on 2026-12-15 in a shortened form (L1 to L6, `audit` dropped,
+the override step through Claude Code). Results: `reports/G5c-release-live-test.md`. It ran after the release, with the
+runtime that the download test (HANDOFF_G5, "Release commands", R6) installed into a temporary HOME. Every command below
+uses the network, so it runs only after the owner's go. No `--deep`.
 
 Goal: check the whole release path once with the real downloaded runtime. Each step records the exit code and the
 first lines of output, as in `docs/G4e-live-test.md`.
