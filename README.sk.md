@@ -8,7 +8,8 @@ Code hooky a pravidlá oprávnení zablokujú obvyklé iné cesty. Úsudok je v 
 > jeho súhlasom, pod licenciou MIT. Myšlienka pochádza od neho a oba projekty sa dopĺňajú: Skilleto rozhoduje, či skill vôbec
 > treba (*„potrebujem ďalší skill?“*), a skill-gate vynucuje, ako sa skill dostane dovnútra. Prečítaj si [víziu projektu
 > Skilleto](https://github.com/sgtkingo/Skilleto/blob/main/docs/PROJECT.md). Skilleto sa od vzniku forku posunulo ďalej (v0.7.0:
-> história inštalácií, uninstall, audity zo skills.sh) a navrhuje sa voliteľná integrácia (pozri [Limity](#limity)).
+> história inštalácií, uninstall, audity zo skills.sh) a autor upstreamu navrhol spoluprácu, o ktorej sa rokuje (pozri
+> [Limity](#limity)).
 
 Stav: **v0.1, skorá verzia.** Prv než sa na to spoľahneš, prečítaj [Limity](#limity). Anglická verzia: [README.md](README.md).
 
@@ -200,8 +201,9 @@ skill-gate zastaví nehody a naivné útoky. Nie je to bezpečnostná hranica. V
   osv.dev a offline sa vráti na vstavaný zoznam.
 - **Pôvodný Skilleto v tom istom projekte.** So zapnutým vynucovaním skill-gate hook zakáže inštalácie pôvodného skillu `skilleto`
   (`npx skills add`) aj jeho uninstall (mazanie súborov v priečinkoch so skillmi) a `audit` ukáže, čo nainštaloval inak, ako
-  nesledované. Tento skill reaguje na „Use skill-gate“, nie na spúšťač Skilleta. Rozriešila by to navrhnutá voliteľná integrácia
-  (Skilleto by robilo `check`, `install` a `uninstall` cez skill-gate, ak je nainštalovaný); v Skilleto zatiaľ nie je.
+  nesledované. Tento skill reaguje na „Use skill-gate“, nie na spúšťač Skilleta. Rozriešila by to voliteľná integrácia, o ktorej
+  sa s autorom upstreamu rokuje (Skilleto by robilo `check`, `install` a `uninstall` cez skill-gate, ak je nainštalovaný); v
+  Skilleto zatiaľ nie je.
 
 Menšie známe limity vo v0.1:
 - **Hash stromu ignoruje režimy súborov.** `chmod` po `check` nezmení ani hash, ani token.
@@ -253,9 +255,11 @@ výstupom `skill-gate check`. Nevkladaj tajomstvá.
 
 ## Ako vznikol
 
-Navrhnuté a revidované s Claude Code. Väčšinu kódu napísal Mistral Large 4 cez strážený skript (executor), ktorý smie meniť len
-povolené súbory. Výsledok má okolo 850 testov, mutačné testovanie bezpečnostne kritických pravidiel a ľudské schválenie pri každom
-kontrolnom bode.
+Navrhnuté a revidované s Claude Code. Časti kódu (parsovanie výstupu skenera, kontroly štruktúry, CLI, radar) napísal Mistral
+Large 4 cez strážený skript (executor), ktorý smie meniť len povolené súbory; každú zmenu skontroloval Claude. Bezpečnostne
+kritické jadro (vyhodnotenie politiky, hook pre Claude Code, mapovanie a pripnutie skenera, inštalátor a najnovšie zmeny
+detekčných pravidiel) napísal a skontroloval Claude. Je tu okolo 850 testov, mutačné testovanie bezpečnostne kritických pravidiel
+a ľudské schválenie pri každom kontrolnom bode.
 
 ## Viac
 

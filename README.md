@@ -9,7 +9,8 @@ code and tests.
 > permission, under the MIT licence. The idea comes from him, and the two projects fit together: Skilleto decides whether a skill
 > is needed at all (*"do I need another skill?"*), and skill-gate enforces how a skill gets in. Read the [Skilleto project
 > vision](https://github.com/sgtkingo/Skilleto/blob/main/docs/PROJECT.md). Skilleto has moved on since the fork (v0.7.0: install
-> history, uninstall, skills.sh audits), and an optional integration is proposed (see [Limits](#limits)).
+> history, uninstall, skills.sh audits), and the upstream author has proposed a collaboration, which is under discussion (see
+> [Limits](#limits)).
 
 Status: **v0.1, early.** Read [Limits](#limits) before you rely on it. Slovak version: [README.sk.md](README.sk.md).
 ## Quick start
@@ -199,8 +200,9 @@ skill-gate stops accidents and naive attacks. It is not a security boundary. Eve
   back to a built-in list offline.
 - **Upstream Skilleto in the same project.** With skill-gate enforcement on, the hook denies the original `skilleto` skill's
   installs (`npx skills add`) and uninstall (removing files in skill folders), and `audit` lists what it installed elsewhere as
-  untracked. This skill answers to "Use skill-gate", not to Skilleto's trigger. A proposed optional integration (Skilleto running
-  `check`, `install` and `uninstall` through skill-gate when it is installed) would address this; it is not in Skilleto today.
+  untracked. This skill answers to "Use skill-gate", not to Skilleto's trigger. An optional integration (Skilleto running `check`,
+  `install` and `uninstall` through skill-gate when it is installed) is under discussion with the upstream author and would
+  address this; it is not in Skilleto today.
 
 Smaller known limits in v0.1:
 - **The tree hash ignores file modes.** A `chmod` after `check` changes neither the hash nor the token.
@@ -251,9 +253,11 @@ the output of `skill-gate check`. Do not paste secrets.
 
 ## How it was built
 
-Designed and reviewed with Claude Code. Most of the code was written by Mistral Large 4 through a guarded executor script that may
-change only allowed files. The result has about 850 tests, mutation testing of the security-critical rules, and a human approval
-at every checkpoint.
+Designed and reviewed with Claude Code. Parts of the code (scanner parsing, the structure checks, the CLI, the radar) were written
+by Mistral Large 4 through a guarded executor script that may change only allowed files; Claude reviewed every change. The
+security-critical core (the policy evaluator, the Claude Code hook, the scanner mapping and pin, the installer and the latest
+detection-rule changes) was written and reviewed by Claude. There are about 850 tests, mutation testing of the security-critical
+rules, and a human approval at every checkpoint.
 
 ## More
 
