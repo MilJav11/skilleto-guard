@@ -30,8 +30,8 @@
 set -eu
 
 repo="MilJav11/skilleto-guard"
-tag="v0.1.0"
-commit="44f3e7e4c8e07b68ddcafb6d9858b0c8d4e85d51"
+tag="v0.1.1"
+commit="010edfde0098a6da67811519cb3e656b1626ab54"
 manifest=".skill-gate-sha256"
 
 fail() { echo "skill-gate: $*" >&2; exit 1; }
