@@ -3,8 +3,8 @@
 # (the fork's own installer; the tests refuse to run any script without the exact marker line above)
 # skill-gate installer and updater for macOS, Linux, WSL and Git Bash.
 #
-# skill-gate is the deterministic gate that is the only path writing into
-# skill folders: pin, quarantine, scan, policy, ledger, install, uninstall,
+# skill-gate is the deterministic gate that is the supported path for writing
+# into skill folders: pin, quarantine, scan, policy, ledger, install, uninstall,
 # audit, plus host enforcement (Claude Code hooks and permission rules).
 #
 # How to use it: download install.sh from a release tag of the repository,
