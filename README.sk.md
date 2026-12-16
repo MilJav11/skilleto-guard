@@ -2,7 +2,7 @@
 
 [English](README.md) | **Slovenčina**
 
-**Jedna bezpečná cesta, ako dostať nové skilly do AI agenta.** Projekt sa volá `skilleto-guard`, príkaz, ktorý dostaneš, je
+**Jedna strážená cesta, ako dostať nové skilly do AI agenta.** Projekt sa volá `skilleto-guard`, príkaz, ktorý dostaneš, je
 `skill-gate`. Stiahne skill do karantény, preskenuje ho, použije pevnú politiku a nainštaluje ho až po tvojom schválení. V Claude
 Code hooky a pravidlá oprávnení zablokujú obvyklé iné cesty. Úsudok je v krátkom `SKILL.md`, vynucovanie v kóde a testoch.
 
@@ -129,7 +129,9 @@ Brána pri chybe blokuje: chyba skenera, čiastočný sken mimo krátkeho zoznam
 ### Výnimka vlastníka (override)
 
 Statické skenovanie je pri legitímnych skilloch hlučné, preto môžeš BLOCK vedome prijať. Schváliť to môžeš len ty: agentovi je
-povedané, aby to nikdy nenavrhoval, a pri zapnutom vynucovaní Claude Code `--override` vždy vyvolá výzvu na povolenie.
+povedané, aby to nikdy nenavrhoval, a pri zapnutom vynucovaní pravidlo `ask` spôsobí, že Claude Code zobrazí výzvu na
+povolenie pri `--override` v predvolenom režime a v režime auto (otestované naživo v režime auto). Pozri upozornenie na
+`bypassPermissions` nižšie.
 
 ```sh
 skill-gate install owner/repo --skill name --scope project --token sg1-<token> --override "prečo to prijímaš"
@@ -157,9 +159,12 @@ skill-gate install owner/repo --skill name --scope project --token sg1-<token> -
 | `enable claude-code --project <priečinok>` | hooky a pravidlá oprávnení |
 | `try`, `radar` | pozri nižšie |
 
-So zapnutým vynucovaním sa ťa Claude Code opýta pred každým `install`, `adopt`, `uninstall`, `enable` a `try`, v každom režime
-oprávnení. Priame zápisy agenta do priečinkov so skillmi, `npx skills add` a `claude plugin install` sú zakázané. Hook pri štarte
-spustí `audit` a ukáže, čo prešlo mimo brány.
+So zapnutým vynucovaním pravidlá `ask` spôsobia, že sa ťa Claude Code opýta pred každým `install`, `adopt`, `uninstall`,
+`enable` a `try` v predvolenom režime a v režime auto (otestované naživo v režime auto). Priame zápisy agenta do priečinkov
+so skillmi, `npx skills add` a `claude plugin install` sú zakázané. Hook pri štarte spustí `audit` a ukáže, čo prešlo mimo brány.
+
+> **Upozornenie: režim `bypassPermissions`** (`--dangerously-skip-permissions`) výzvy na povolenie preskakuje, takže na výzvu
+> skill-gate sa v ňom nedá spoliehať. V chránenom projekte tento režim nepoužívaj.
 
 ## Radar
 
@@ -202,6 +207,8 @@ skill-gate zastaví nehody a naivné útoky. Nie je to bezpečnostná hranica. V
 - **Skilly z pluginov sú mimo brány.** Skill, ktorý príde cez plugin Claude Code (`/plugin`, ktorý napíšeš ty), hooky nevidia.
   `audit` ho vie len vypísať ako „plugin-managed, not gate-controlled“.
 - **Vynucovanie na hostiteľovi existuje len pre Claude Code**, a to až po dialógu o dôvere k pracovnému priečinku.
+- **Režim `bypassPermissions` výzvy preskakuje.** S `--dangerously-skip-permissions` sa Claude Code nepýta, takže ľudská výzva
+  pri `install`, `adopt`, `uninstall`, `enable`, `try` a `--override` odpadne. V chránených projektoch tento režim nepoužívaj.
 - **Len statický sken.** Vo v0.1 nie je prechod cez LLM ani druhý skener. Kontrola závislostí v SkillSpectore môže hľadať na
   osv.dev a offline sa vráti na vstavaný zoznam.
 - **Pôvodný Skilleto v tom istom projekte.** So zapnutým vynucovaním skill-gate hook zakáže inštalácie pôvodného skillu `skilleto`

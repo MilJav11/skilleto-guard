@@ -31,7 +31,7 @@ Community feedback on upstream (LinkedIn discussion): rules written in SKILL.md 
 | Layer | Job | Enforced by |
 |---|---|---|
 | SKILL.md (judgment) | Is the gap real? Which candidate fits? Explain to the owner. | Nothing (advisory) |
-| `skill-gate` CLI (deterministic) | The only path that writes into skill folders: pin, quarantine, scan, policy, ledger, install, uninstall, audit. | Code + tests |
+| `skill-gate` CLI (deterministic) | The supported path for writing into skill folders: pin, quarantine, scan, policy, ledger, install, uninstall, audit. | Code + tests |
 | Host enforcement | Block every other write path into skill folders; force a human prompt for install. | Claude Code hooks and `permissions.ask`; `tool/executor.sh` protected paths; `ai-safe` |
 | Human | Approves every install; reviews REVIEW findings. | Claude Code permission prompt |
 

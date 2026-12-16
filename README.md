@@ -2,7 +2,7 @@
 
 **English** | [Slovenčina](README.sk.md)
 
-**One safe path for getting new skills into an AI coding agent.** The project is `skilleto-guard`; the command it gives you is
+**One guarded path for getting new skills into an AI coding agent.** The project is `skilleto-guard`; the command it gives you is
 `skill-gate`. It downloads a skill into quarantine, scans it, applies a fixed policy and installs it only after you approve. In
 Claude Code, hooks and permission rules block the usual other routes. Judgment stays in a short `SKILL.md`; enforcement lives in
 code and tests.
@@ -128,7 +128,8 @@ never a PASS.
 ### Owner override
 
 Static scanning is noisy on legitimate skills, so you can accept a BLOCK knowingly. Only you can approve it: the agent is told
-never to suggest it, and with Claude Code enforcement on, `--override` always triggers a permission prompt.
+never to suggest it, and with Claude Code enforcement on, the `ask` rule makes Claude Code show a permission prompt for
+`--override` in the default and auto permission modes (live-tested in auto mode). See the `bypassPermissions` warning below.
 
 ```sh
 skill-gate install owner/repo --skill name --scope project --token sg1-<token> --override "why you accept this"
@@ -156,9 +157,12 @@ skill-gate install owner/repo --skill name --scope project --token sg1-<token> -
 | `enable claude-code --project <dir>` | hooks and permission rules |
 | `try`, `radar` | see below |
 
-With enforcement on, Claude Code asks you before every `install`, `adopt`, `uninstall`, `enable` and `try`, in every permission
-mode. The agent's direct writes into skill folders, `npx skills add` and `claude plugin install` are denied. A start-up hook runs
-`audit` and shows what got past.
+With enforcement on, the `ask` rules make Claude Code prompt you before every `install`, `adopt`, `uninstall`, `enable` and `try`
+in the default and auto permission modes (live-tested in auto mode). The agent's direct writes into skill folders,
+`npx skills add` and `claude plugin install` are denied. A start-up hook runs `audit` and shows what got past.
+
+> **Warning: `bypassPermissions` mode** (`--dangerously-skip-permissions`) skips permission prompts, so skill-gate's prompt cannot
+> be relied on there. Do not use that mode in a protected project.
 
 ## Radar
 
@@ -201,6 +205,8 @@ skill-gate stops accidents and naive attacks. It is not a security boundary. Eve
 - **Plugin skills are outside the gate.** A skill that arrives through a Claude Code plugin (`/plugin`, typed by you) is invisible
   to hooks. `audit` can only list it as "plugin-managed, not gate-controlled".
 - **Host enforcement exists only for Claude Code**, and only after the workspace trust dialog.
+- **`bypassPermissions` mode skips the prompts.** With `--dangerously-skip-permissions` Claude Code does not ask, so the human
+  prompt for `install`, `adopt`, `uninstall`, `enable`, `try` and `--override` is gone. Do not use that mode in protected projects.
 - **Static scan only.** No LLM pass and no second scanner in v0.1. SkillSpector's dependency check may look up osv.dev and falls
   back to a built-in list offline.
 - **Upstream Skilleto in the same project.** With skill-gate enforcement on, the hook denies the original `skilleto` skill's
