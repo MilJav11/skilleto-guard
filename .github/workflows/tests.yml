@@ -1,0 +1,31 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      # actions/checkout v6.1.0 (lightweight tag, so the tag SHA is the commit SHA)
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Require Python 3.12
+        run: |
+          python3 --version
+          python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)'
+          command -v python3.12
+
+      - name: Run the full test suite
+        run: |
+          export HOME="$(mktemp -d)"
+          python3.12 -m unittest discover -s tests -t .

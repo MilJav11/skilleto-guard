@@ -2,6 +2,8 @@
 
 [English](README.md) | **Slovenčina**
 
+[![tests](https://github.com/MilJav11/skilleto-guard/actions/workflows/tests.yml/badge.svg)](https://github.com/MilJav11/skilleto-guard/actions/workflows/tests.yml)
+
 **Jedna strážená cesta, ako dostať nové skilly do AI agenta.** Projekt sa volá `skilleto-guard`, príkaz, ktorý dostaneš, je
 `skill-gate`. Stiahne skill do karantény, preskenuje ho, použije pevnú politiku a nainštaluje ho až po tvojom schválení. V Claude
 Code hooky a pravidlá oprávnení zablokujú obvyklé iné cesty. Úsudok je v krátkom `SKILL.md`, vynucovanie v kóde a testoch.
