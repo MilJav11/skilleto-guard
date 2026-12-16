@@ -1042,3 +1042,48 @@ repository is public and the release has `install.sh` and `SHA256SUMS`. The down
 (R7) passed with every expected decision. Report: `reports/G5c-release-live-test.md`. Its backlog for v0.1.1 (not done):
 the README wording about partial scans (EN line 137, SK line 138), the `install.sh` header wording, and an optional
 wrong-order uninstall test. The owner's own runtime is older than R and is updated from the verified asset.
+
+## Release v0.1.1 (2026-12-16)
+
+Wording and CI release. No change to policy or to any code in `skill_gate/` except one docstring.
+
+### What changed (commits on `agent/20261212-093927`, in order)
+
+| Commit | Subject |
+|---|---|
+| `c7e36a5` | README: v0.1.1 wording for PyPI warning and partial scans (precise PyPI package description; only partial scans outside `PARTIAL_ALLOWED_REASONS` are never overridable; adopt example uses v0.1.1) |
+| `256eea1` | README: claims match what was tested; DESIGN: the supported path ("One guarded path"; `ask` rules prompt in default and auto mode, live-tested in auto; `bypassPermissions` warning in the text and in Limits; DESIGN line 34 says "the supported path for writing into skill folders", owner-approved edit) |
+| `d0f9b03` | install.sh: header wording matches the README (comment in `install.sh` and the docstring of `skill_gate/__init__.py`, both owner-approved; no code change) |
+| `010edfd` | Add CI: `.github/workflows/tests.yml` (push to `main`, pull requests; `ubuntu-24.04`; `contents: read`; no secrets; `actions/checkout` v6.1.0 pinned to `d23441a48e516b6c34aea4fa41551a30e30af803`, a lightweight tag; no `setup-python`, no `pip`; fails unless `python3` is 3.12+ and `python3.12` exists; full suite with a temporary `HOME`); tests badge in both READMEs |
+| `8a57c4e` | Pin install.sh to v0.1.1 (`tag="v0.1.1"`, `commit=010edfde0098a6da67811519cb3e656b1626ab54`, the CI commit) |
+
+### Release facts
+
+| Item | Value |
+|---|---|
+| Release commit R | `010edfde0098a6da67811519cb3e656b1626ab54` (the code that `install.sh` downloads) |
+| Pin commit P | `8a57c4e333bb4deca76b46a51d4345af8c87cf5a` (changes only `install.sh`) |
+| Tag | `v0.1.1`, annotated, tag object `0639b495456333a1ae4ba30402c5d155e4f49974`, points at P |
+| `main` on origin | P (fast-forward from `77afbce`); the tag was pushed alone after CI was green |
+| Release assets | `install.sh` (sha256 `263dc49cabb21e83a6877e651b3ed8c838f50695dd6926558d079e3fc9d97add`, 258 lines, 9939 bytes), `SHA256SUMS` |
+| CI on P | green: `Ran 851 tests`, `OK (skipped=6)`. Locally 4 are skipped; the 2 extra CI skips were not identified (probably user namespaces or the real scanner) |
+| Pre-push scan | 5 commits since `77afbce`: 0 secret hits, 0 personal-data hits, 0 suspicious file names (counts only; not checked: plain words "token" and "secret" one by one, binary files) |
+| Local suite before each commit | 851 tests, OK, 4 skipped; also run in a shallow clone with an empty environment and a temporary `HOME` |
+
+Reported by the owner (Claude did not see the output): the download test from the public release URL ended with `SAME` against
+`010edfd`, and the owner's real runtime was updated from the verified asset and ended with `SAME`.
+
+### Not verified
+
+- macOS.
+- Why Claude Code showed its own prompt text instead of the hook's reason (open since G5c).
+- `bypassPermissions` is documented as skipping the prompts; it was not tested.
+- The README sentence that deleting the runtime before the hooks can stop the agent's tools (the wrong-order uninstall test was skipped).
+
+### Remaining backlog (not done, none blocks use)
+
+1. The tree hash ignores file modes: a `chmod` after `check` changes neither the hash nor the token (also in README, Limits).
+2. `__pycache__` folders are outside the install manifest.
+3. Optional: record the observed permission prompt text in `docs/G2-enforcement.md`.
+4. Optional: run the wrong-order uninstall test once and keep or soften the README sentence.
+5. Wait for real feedback before adding features.
