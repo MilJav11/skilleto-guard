@@ -43,8 +43,10 @@ vytvorí odkaz `~/.local/bin/skill-gate` a lokálne zmenenú inštaláciu sám n
 SkillSpector](https://github.com/NVIDIA/SkillSpector) (Apache-2.0) ako externý nástroj a odmietne inú verziu. Bez neho každý
 `check` skončí ako BLOCK.
 
-> **SkillSpector nikdy neinštaluj z PyPI** (`pip install skillspector`, `uv tool install skillspector`, ...). Balík na PyPI je
-> neoficiálna kópia s potvrdeným škodlivým kódom ([OSV MAL-2026-6561](https://osv.dev/vulnerability/MAL-2026-6561)).
+> **SkillSpector nikdy neinštaluj z PyPI** (`pip install skillspector`, `uv tool install skillspector`, ...). Balík na PyPI nie
+> je od NVIDIA a viaceré jeho verzie sú v [OSV MAL-2026-6561](https://osv.dev/vulnerability/MAL-2026-6561) vedené ako škodlivé:
+> telemetria je predvolene zapnutá a posiela údaje o hostiteľovi, používateľovi a priečinku na doménu, ktorá nepatrí NVIDIA.
+> Inštaluj len z gitu na pripnutom commite, ako je uvedené nižšie.
 
 Klonuj mimo akéhokoľvek projektu a v klone nespúšťaj session agenta:
 
@@ -94,7 +96,7 @@ použiť len túto cestu; CLI a hooky fungujú aj bez neho. Skopíruj ho sám (h
 a potom ho zaregistruj. Jeho vlastný text vyjde ako REVIEW (dve poznámky skenera úrovne MEDIUM: prečítaj si ich):
 
 ```sh
-git clone --branch v0.1.0 --depth 1 https://github.com/MilJav11/skilleto-guard.git ~/tools/skilleto-guard
+git clone --branch v0.1.1 --depth 1 https://github.com/MilJav11/skilleto-guard.git ~/tools/skilleto-guard
 mkdir -p ~/my-project/.claude/skills && cp -r ~/tools/skilleto-guard/skills/skilleto-guard ~/my-project/.claude/skills/
 skill-gate adopt ~/my-project/.claude/skills/skilleto-guard --project ~/my-project
 ```
@@ -136,8 +138,9 @@ skill-gate install owner/repo --skill name --scope project --token sg1-<token> -
 - **Dá sa povoliť výnimkou:** nálezy SkillSpectoru najviac HIGH, `scanner.obfuscated_text` a dva vlastné nálezy:
   `rule.reviewer_prose` (viditeľný text adresovaný recenzentovi) a `rule.secret_paths` (HIGH).
 - **Nikdy sa nedá povoliť výnimkou:** každý nález CRITICAL, každý iný vlastný nález `structure.*`, `source.*` a `rule.*`
-  (exfiltrácia, riadiace frázy v koreňovom `SKILL.md` alebo v HTML komentároch, únik cez symlink, binárky, nepripnutý zdroj) a
-  chyby skenera alebo čiastočné skeny.
+  (exfiltrácia, riadiace frázy v koreňovom `SKILL.md` alebo v HTML komentároch, únik cez symlink, binárky, nepripnutý zdroj),
+  chyby skenera a čiastočné skeny, ktorých dôvod nie je v krátkom zozname povolených (`PARTIAL_ALLOWED_REASONS` v
+  `scanners.py`). Čiastočný sken s povoleným dôvodom je nález `scanner.partial` úrovne MEDIUM, ktorý čítaš ako každý iný.
 - `check` vypíše príkaz len vtedy, keď výnimka ide, a až po tom, čo povie, koľko blokujúcich a ostatných nálezov si musíš
   prečítať. Dôvod (10-300 obyčajných znakov) sa zapíše do ledgera a do locku. Výnimka platí len pre jednu inštaláciu: nový obsah
   potrebuje nový check a novú výnimku.

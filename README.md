@@ -44,7 +44,9 @@ SkillSpector](https://github.com/NVIDIA/SkillSpector) (Apache-2.0) as an externa
 every `check` ends in BLOCK.
 
 > **Never install SkillSpector from PyPI** (`pip install skillspector`, `uv tool install skillspector`, ...). The PyPI package is
-> an unofficial copy with confirmed malicious code ([OSV MAL-2026-6561](https://osv.dev/vulnerability/MAL-2026-6561)).
+> not from NVIDIA, and several of its versions are listed as malicious in [OSV
+> MAL-2026-6561](https://osv.dev/vulnerability/MAL-2026-6561): telemetry is on by default and sends host, user and directory
+> data to a non-NVIDIA domain. Install only from git at the pinned commit, as below.
 
 Clone outside any project, and do not start an agent session inside the clone:
 
@@ -93,7 +95,7 @@ and to use only this path; the CLI and hooks work without it. Copy it yourself (
 folders), then register it. Its own text is REVIEW (two MEDIUM scanner notes: read them):
 
 ```sh
-git clone --branch v0.1.0 --depth 1 https://github.com/MilJav11/skilleto-guard.git ~/tools/skilleto-guard
+git clone --branch v0.1.1 --depth 1 https://github.com/MilJav11/skilleto-guard.git ~/tools/skilleto-guard
 mkdir -p ~/my-project/.claude/skills && cp -r ~/tools/skilleto-guard/skills/skilleto-guard ~/my-project/.claude/skills/
 skill-gate adopt ~/my-project/.claude/skills/skilleto-guard --project ~/my-project
 ```
@@ -135,8 +137,9 @@ skill-gate install owner/repo --skill name --scope project --token sg1-<token> -
 - **Can be overridden:** SkillSpector issues up to HIGH, `scanner.obfuscated_text`, and two own findings: `rule.reviewer_prose`
   (visible text aimed at the reviewer) and `rule.secret_paths` (HIGH).
 - **Can never be overridden:** any CRITICAL finding, every other own `structure.*`, `source.*` and `rule.*` finding (exfiltration,
-  steering phrases in the root `SKILL.md` or in HTML comments, symlink escape, binaries, an unpinned source), and scanner errors
-  or partial scans.
+  steering phrases in the root `SKILL.md` or in HTML comments, symlink escape, binaries, an unpinned source), scanner errors, and
+  partial scans whose reason is outside a short allow-list (`PARTIAL_ALLOWED_REASONS` in `scanners.py`). A partial scan with an
+  allowed reason is a MEDIUM `scanner.partial` finding that you read like any other.
 - `check` prints the command only when an override is possible, after saying how many blocking and other findings you have to
   read. The reason (10-300 plain characters) goes into the ledger and the lock. An override is per install: new content needs a
   new check and a new override.
