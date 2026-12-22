@@ -21,10 +21,15 @@
 
 ## Working mode
 - **Design first, code second.** Large changes start with a spec and a checkpoint (G0..G5 in DESIGN section 8). Stop at each checkpoint.
-- **Claude is architect and reviewer. Mistral (Vibe CLI) is the executor** for tasks of about 200 changed lines: `tool/executor.sh <spec-file> [run-name]`.
-  - `tool/executor.sh` exists (G1): pinned `mistral-large-4`, `--max-tokens`, exit 5 on HEAD moved or on any change outside the write allowlist
-    (`skill_gate/*.py` and `bin/*`, except `skill_gate/{model,policy,__init__,scanner_map,scanner_pin,unicode_check,try_project}.py`), exit 6 on quota. Logs: `/tmp/skilleto-guard-executor/<run>/`.
-    While a run is in progress, Claude edits nothing in the repo (any change counts as the executor's and gives exit 5).
+- **Claude is architect and reviewer. Mistral (Vibe CLI) is the executor** for tasks of about 200 changed lines: `tool/executor.sh`.
+  - `tool/executor.sh` is the thin shim to the shared executor (`~/projects/_shared/docs/EXECUTOR.md`), pinned by sha256 in `tool/executor.env`.
+    Usage: `tool/executor.sh [--model <name>] <spec-file> [run-name]`, in the background. The spec needs a `Files to read:` block.
+    Models: `mistral-5-0-flash` first, `mistral-large-4` as the second try.
+  - Writable: only the modules listed one by one in `WRITE_ALLOW`. Closed (Claude only): `skill_gate/{__init__,claude_hook,model,policy,scanner_map,scanner_pin,try_project,unicode_check}.py`,
+    `bin/`, `install.sh`, `tests/`, `policy/`, `docs/`, `tool/`, `CLAUDE.md`. Claude edits `tool/executor.env` only with the owner's explicit OK.
+  - Exit 5: a closed path, `.git` content, HEAD or the branch changed (if `.git` changed, run no git command and tell the owner). Exit 6: quota, STOP.
+    Exit 4: failed run or model not verified. Logs: `reports/executor-runs/<run-id>/` (gitignored); read `changed.txt` and `meta.json` first.
+    While a run is in progress, Claude edits nothing in the repo and runs no Python from it (a new `__pycache__` file also gives exit 5).
   - Claude writes the spec **and the failing tests first**. One task = one concern. Mistral has file tools only (no shell): Claude runs tests, diffs and git.
   - Review fixes: Claude may fix up to about 30 lines per module itself after reviewing executor output, each fix covered by a test
     and listed in the handoff (owner decision at G1). Bigger changes go back to Mistral.

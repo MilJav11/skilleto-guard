@@ -29,7 +29,7 @@ def list_entries(root) -> list[Entry]:
             mode = os.lstat(full).st_mode
             if stat.S_ISLNK(mode):
                 target = os.readlink(full)
-                digest = hashlib.sha256(target.encode("utf-8")).hexdigest()
+                digest = hashlib.sha256(target.encode("utf-8", "surrogateescape")).hexdigest()
                 entries.append(Entry(rel, "symlink", len(target), digest))
             elif stat.S_ISREG(mode):
                 hasher = hashlib.sha256()
@@ -49,7 +49,7 @@ def list_entries(root) -> list[Entry]:
             if stat.S_ISLNK(os.lstat(full).st_mode):
                 rel = os.path.relpath(full, root).replace(os.sep, "/")
                 target = os.readlink(full)
-                digest = hashlib.sha256(target.encode("utf-8")).hexdigest()
+                digest = hashlib.sha256(target.encode("utf-8", "surrogateescape")).hexdigest()
                 entries.append(Entry(rel, "symlink", len(target), digest))
     entries.sort(key=lambda entry: entry.path)
     return entries
@@ -58,5 +58,5 @@ def list_entries(root) -> list[Entry]:
 def tree_hash(root) -> str:
     hasher = hashlib.sha256()
     for entry in list_entries(root):
-        hasher.update(f"{entry.kind}\0{entry.path}\0{entry.digest}\n".encode("utf-8"))
+        hasher.update(f"{entry.kind}\0{entry.path}\0{entry.digest}\n".encode("utf-8", "surrogateescape"))  # names are bytes
     return hasher.hexdigest()

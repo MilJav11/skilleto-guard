@@ -6,6 +6,7 @@ All network and subprocess calls fail closed with ``SourceError``.
 
 from __future__ import annotations
 
+import http.client
 import os
 import subprocess
 import urllib.error
@@ -141,7 +142,7 @@ def download(url: str, max_bytes: int) -> bytes:
                 chunks.append(chunk)
     except SourceError:
         raise
-    except (urllib.error.URLError, OSError) as error:
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
         raise SourceError(f"cannot download {url}: {error}") from None
     return b"".join(chunks)
 

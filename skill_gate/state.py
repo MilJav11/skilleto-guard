@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
 import shutil
+import sys
 import tempfile
+import threading
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
@@ -71,6 +76,78 @@ class Paths:
     def ledger_file(self, scope: str, project: Path) -> Path:
         self._check_scope(scope)
         return (project if scope == "project" else self.data) / "skills-ledger.md"
+
+
+LOCK_WAIT = 900  # seconds; longer than one check with a scan at its time limit
+LOCK_NOTICE = 2  # seconds of silent waiting before the reason is printed
+_IN_PROCESS = threading.RLock()
+_HELD: dict[str, int] = {}  # lock path -> open file descriptor
+
+
+def _same_file(fd: int, path) -> bool:
+    try:
+        return os.path.samestat(os.fstat(fd), os.lstat(path))
+    except OSError:
+        return False
+
+
+def holds_lock(cache: Path) -> bool:
+    """False when this process has no lock, or when someone removed or replaced the lock file: another run may work too."""
+    path = str(Path(cache) / "gate.lock")
+    return path in _HELD and _same_file(_HELD[path], path)
+
+
+@contextmanager
+def exclusive(cache: Path, wait: float = LOCK_WAIT):
+    """One check, install, adopt, try or uninstall at a time per cache folder (flock on `<cache>/gate.lock`).
+
+    Two runs share the quarantine, scan and lock files: a second `check` could empty the folder the first one was reading,
+    and the first then gave PASS for files it had not seen. The same thread may enter again (install calls check).
+    """
+    started = time.monotonic()
+    deadline, announced = started + wait, False
+    if not _IN_PROCESS.acquire(timeout=wait):
+        raise GateError("another skill-gate run is still working; try again later")
+    try:
+        path = Path(cache) / "gate.lock"
+        if str(path) in _HELD:
+            yield
+            return
+        def open_lock() -> int:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                return os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            except OSError as error:
+                raise GateError(f"cannot open {path}: {error}") from None
+
+        fd = open_lock()
+        try:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if _same_file(fd, path):
+                        break
+                    new = open_lock()  # the file was replaced while we waited: our lock would exclude nobody
+                    os.close(fd)
+                    fd = new
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise GateError("another skill-gate run is still working; try again later") from None
+                    if not announced and time.monotonic() >= started + LOCK_NOTICE:
+                        announced = True
+                        print(f"skill-gate: waiting for another skill-gate run to finish (lock {path})", file=sys.stderr, flush=True)
+                    time.sleep(0.1)
+                except OSError as error:
+                    raise GateError(f"cannot lock {path}: {error}") from None
+            _HELD[str(path)] = fd
+            try:
+                yield
+            finally:
+                _HELD.pop(str(path), None)
+        finally:
+            os.close(fd)
+    finally:
+        _IN_PROCESS.release()
 
 
 def load_lock(path: Path) -> dict:

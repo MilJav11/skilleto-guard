@@ -51,6 +51,34 @@ Bash, in this order:
    `skill-gate check|list|audit`), no redirect, no substitution; otherwise deny. If the command contains `$` or a backtick, the
    reason adds how to read instead: write each path out literally, or use the Read tool (G4f F4c; the decision stays deny).
 4. Otherwise no opinion.
+
+Since the v0.1.2 review (`tests/test_review_hook.py`). The hook knows common plain commands, not every spelling; each "is a deny" below is meant
+that way:
+- Every command is read twice, and either reading can deny. The first is the text as shlex splits it, comments included. The second
+  (`_shell_view`) is what the shell runs: comments are dropped, lines that end in a backslash are joined, and heredoc bodies are read
+  on their own. Without it an apostrophe in a comment or a heredoc (`# let's clean up`) hid the next lines. If its quotes still do not
+  match, it is split without them. Rule 1 also looks at the dequoted words: `ins""tall` or a quoted first word is
+  a deny. `skill-gate $X`, `skill-gate i*` and `skill-gat? install` are a deny: the ask rule matches text and could not see them.
+- Rule 2 looks past assignments, shell keywords and wrappers (`CI=1`, `then`, `env`, `sudo`, `timeout`, ...), knows `npm x` and
+  `npx vercel-labs/skills`, and everything here applies again to a command string given to another shell (`sh -c '...'`, `echo '...' | sh`).
+- Rule 3 uses the event's `cwd` and every `cd` or `pushd` earlier in the same command (at most 20): a relative path that leads into a protected folder counts, and in a protected folder only read-only commands run.
+- Commands that remove, move or fill a whole tool folder (`rm -rf .claude`, `cp -r pack/. .claude/`, `rm -rf ./.*`, `git clean -fdx .claude`) are a deny; so is `find` with
+  `-delete`, or `-exec` of a program that is not read-only, when it starts from or looks for such a folder. Copying one named file into `.claude/`
+  is allowed, except the settings files.
+- A folder that a `cd` in the command may have entered stays possible until the end, because a `cd` can fail or end with its subshell. The number
+  of folders is limited; more than 20 folder changes are a deny. Cost:
+  `cd .claude && ls && cd .. && git add *.md` is denied. An inner shell (`bash -c '...'`, a heredoc) is judged from all of these folders.
+- `$(...)` counts as one word of the outer command (`cp -r $(ls -d /tmp/x) .claude/`); many of them are also read as a command of their own.
+- A removing command also gets the names that a simple `find` or `ls` passes to it. Less simple arrangements are not all followed.
+- The common forms of copying a whole tool folder (`cp -r x/.claude ~/`, and the same with `rsync`, `scp`, `ln` or `tar c ... | tar x`) to the home folder
+  (`~`, `$HOME`, the path), the project, the current folder or one above it are a deny: Claude Code loads it there. Less common option orders,
+  pipelines and ways to write the target are not all recognised. Copies to other folders are allowed, unless the target is itself named like a tool folder. The common forms of `mv` of such a
+  folder, and of `tar x` or `unzip` that name it, are a deny for every target. A parent folder or an archive that contains it without the command naming it is not seen.
+- Not covered, in general terms: some ways to nest one command in another, folder names that are built from variables, expansions or unusual
+  quoting, program text for an interpreter, other tools that start commands or unpack files, git commands that change files without naming
+  the folder, other installers for skills, and tools other than Bash that run commands. Before Claude Code 2.1.314 the `Monitor` tool is not
+  covered either (from that version on, a `Bash` matcher sees it too, according to the documentation). `audit` finds the result afterwards.
+
 Unparseable command text (shlex error) counts as not read-only. Text checks are case-insensitive and also run on the dequoted tokens
 (`.cl""aude/skills`); a glob right below a tool folder (`.claude/sk*`) counts as a protected mention; a launcher path ending in `/skill-gate`
 is protected (a planted fake `skill-gate` would receive the owner's approval). Any text mention of skill-gate plus `install`/`uninstall`/`enable`

@@ -1,7 +1,7 @@
 #!/bin/sh
 # skill-gate-fork-installer v1
 # (the fork's own installer; the tests refuse to run any script without the exact marker line above)
-# skill-gate installer and updater for macOS, Linux, WSL and Git Bash.
+# skill-gate installer and updater for macOS, Linux and WSL.
 #
 # skill-gate is the deterministic gate that is the supported path for writing
 # into skill folders: pin, quarantine, scan, policy, ledger, install, uninstall,
@@ -28,6 +28,7 @@
 # where `skill-gate radar` finds it. That file is yours to edit: an existing
 # one is never replaced, not even with SKILL_GATE_FORCE=1.
 set -eu
+unset CDPATH || :  # with it, `cd` prints the folder into the listings
 
 repo="MilJav11/skilleto-guard"
 tag="v0.1.1"
@@ -77,6 +78,25 @@ listing() {
   (cd "$1" && managed | while IFS= read -r file; do
      if [ -f "$file" ]; then printf '%s  %s\n' "$(sha "$file")" "$file"; fi
    done) | LC_ALL=C sort
+}
+# What the launcher refuses to start with (v0.1.2): importable files and symlinks
+# that are not managed. A plain extra skill_gate/*.py is already in the listing.
+strays() {
+  { (cd "$1" && find . \( -path ./runtime-backups -o -name __pycache__ -o -name ".?*" \) -prune -o ! -type d -exec sh -c '
+     for file; do
+       file="${file#./}"
+       case "$file" in *"
+"*) printf "    unexpected  %s\n" "$file"; continue ;; esac
+       if [ -f "$file" ] && [ ! -L "$file" ]; then
+         case "$file" in skill_gate/*/*) ;; skill_gate/*.py) continue ;; esac
+       elif [ -d "$file" ]; then
+         printf "    unexpected  %s\n" "$file"; continue
+       fi
+       case "$file" in
+         *.[pP][yY] | *.[pP][yY][cC] | *.[sS][oO] | *.[pP][yY][dD] | *.[dD][lL][lL] | *.[dD][yY][lL][iI][bB])
+           printf "    unexpected  %s\n" "$file" ;;
+       esac
+     done' sh {} +) || echo "    unreadable  a folder in $1"; } | LC_ALL=C sort
 }
 # Files that differ between two listings, one per line, prefixed by the change.
 describe() {
@@ -130,21 +150,26 @@ if [ -e "$link" ] || [ -L "$link" ]; then
 fi
 
 installed=0
-if [ -f "$runtime/$manifest" ]; then
+# Without its manifest a runtime counts as changed, so nothing in it is overwritten without a backup.
+if [ -f "$runtime/$manifest" ] || [ -e "$runtime/bin/skill-gate" ] || ls "$runtime"/skill_gate/*.py >/dev/null 2>&1; then
   installed=1
   if [ "$mode" = install ]; then
     fail "$runtime already installed. To update it, run again with SKILL_GATE_UPDATE=1."
   fi
   listing "$runtime" >"$tmp/current"
-  LC_ALL=C sort "$runtime/$manifest" >"$tmp/recorded"
-  if LC_ALL=C sort "$tmp/recorded" | cmp -s - "$tmp/current"; then
-    if cmp -s "$tmp/current" "$tmp/new"; then
+  if [ -f "$runtime/$manifest" ]; then LC_ALL=C sort "$runtime/$manifest"; fi >"$tmp/recorded"
+  strays "$runtime" >"$tmp/strays"
+  if cmp -s "$tmp/recorded" "$tmp/current" && [ ! -s "$tmp/strays" ]; then
+    # A missing link or a launcher that cannot be started is repaired like an update.
+    if cmp -s "$tmp/current" "$tmp/new" && { [ "$mode" = check ] || { [ -x "$runtime/bin/skill-gate" ] &&
+         [ "$(readlink "$link" 2>/dev/null || true)" = "$runtime/bin/skill-gate" ]; }; }; then
       say "$runtime is up to date."
       exit 0
     fi
   elif [ -z "$force" ]; then
     reason="it was changed after installation:
-$(describe "$tmp/recorded" "$tmp/current")"
+$(if [ -f "$runtime/$manifest" ]; then describe "$tmp/recorded" "$tmp/current"
+  else echo "    missing     the install record $manifest (an interrupted install or update?)"; fi; cat "$tmp/strays")"
     if [ "$mode" = check ]; then
       say "$runtime: $reason"
       exit 0
@@ -162,7 +187,8 @@ if [ "$mode" = check ]; then
   exit 0
 fi
 
-# 4. Install or update, with a backup of the current files.
+# 4. Install or update, with a backup of the current files. Ctrl-C must not leave half of the files (about a second).
+trap '' INT TERM HUP
 new_backup() {
   b="$runtime/runtime-backups/$(date -u +%Y%m%dT%H%M%SZ)"
   n=1
@@ -176,13 +202,19 @@ new_backup() {
 copy_managed() {
   dst="$1"
   (cd "$source" && managed | while IFS= read -r file; do
-     mkdir -p "$dst/$(dirname "$file")"
-     cp "$file" "$dst/$file"
-     if [ "$file" = bin/skill-gate ]; then chmod 755 "$dst/$file"; else chmod 644 "$dst/$file"; fi
-   done) && listing "$dst" >"$dst/$manifest"
+     # set -e is off inside `if ! copy_managed`: without the exits a failed cp went unnoticed.
+     mkdir -p "$dst/$(dirname "$file")" && [ ! -d "$dst/$file" ] && cp "$file" "$dst/$file" || exit 1
+     if [ "$file" = bin/skill-gate ]; then bits=755; else bits=644; fi
+     chmod "$bits" "$dst/$file" || exit 1
+   done) && listing "$dst" >"$tmp/copied" && cmp -s "$tmp/new" "$tmp/copied" && cp "$tmp/copied" "$dst/$manifest"
+}
+# After a failed copy. Files of the new version that the old one does not have must go: the launcher refuses unknown modules.
+remove_new() {
+  cut -c67- "$tmp/new" | while IFS= read -r file; do [ -z "$file" ] || rm -f "${runtime:?}/$file" || :; done
+  rm -f "${runtime:?}/${manifest:?}"
 }
 restore_backup() {
-  (cd "$1" && find . -type f | sed 's|^\./||' | while IFS= read -r file; do
+  (cd "$1" && find . ! -type d | sed 's|^\./||' | while IFS= read -r file; do
      mkdir -p "$runtime/$(dirname "$file")"
      mv "$1/$file" "$runtime/$file"
    done)
@@ -192,34 +224,45 @@ backup=""
 if [ "$installed" = 1 ]; then
   backup="$(new_backup)"
   if [ -n "$force" ]; then
-    # Everything in the runtime except the lock, the ledger, the backups and
-    # the manifest goes into the backup, so planted files disappear too.
-    (cd "$runtime" && find . -type f \
-       ! -name skill-gate.lock.json ! -name skills-ledger.md ! -name "$manifest" \
-       ! -path "./runtime-backups/*" | sed 's|^\./||' | while IFS= read -r file; do
-       mkdir -p "$backup/$(dirname "$file")"
-       mv "$file" "$backup/$file"
-     done)
+    # Everything in the runtime except the lock, the ledger and the backups goes
+    # into the backup, so planted files and symlinks disappear too, and the
+    # folders they leave empty.
+    if ! (cd "$runtime" && find . -path ./runtime-backups -prune -o ! -type d \
+       ! -path ./skill-gate.lock.json ! -path ./skills-ledger.md -exec sh -c '
+       backup="$1"; shift
+       for file; do
+         mkdir -p "$backup/$(dirname "$file")" && mv "$file" "$backup/$file" || exit 1
+       done' sh "$backup" {} +); then
+      restore_backup "$backup"
+      fail "cannot move all files of $runtime (check its permissions); the previous version was restored"
+    fi
+    (cd "$runtime" && find . -depth -type d ! -path . ! -path "./runtime-backups*" -exec rmdir {} \; 2>/dev/null) || :
   else
-    (cd "$runtime" && managed | while IFS= read -r file; do
+    if ! (cd "$runtime" && { managed; echo "$manifest"; } | while IFS= read -r file; do
        if [ -f "$file" ]; then
-         mkdir -p "$backup/$(dirname "$file")"
-         mv "$file" "$backup/$file"
+         mkdir -p "$backup/$(dirname "$file")" && mv "$file" "$backup/$file" || exit 1
        fi
-     done)
-    mv "$runtime/$manifest" "$backup/$manifest"
+     done); then
+      restore_backup "$backup"
+      fail "cannot move all files of $runtime (check its permissions); the previous version was restored"
+    fi
   fi
   if ! copy_managed "$runtime"; then
+    remove_new
     restore_backup "$backup"
     fail "update of $runtime failed; the previous version was restored from $backup"
   fi
   say "updated $runtime; the previous version is in $backup"
 else
   mkdir -p "$runtime"
-  copy_managed "$runtime" || fail "installation into $runtime failed"
+  if ! copy_managed "$runtime"; then
+    remove_new
+    fail "installation into $runtime failed; run install.sh again"
+  fi
   say "installed skill-gate into $runtime"
 fi
 
+trap - INT TERM HUP
 mkdir -p "$(dirname "$link")"
 link_ok=""
 if [ -e "$link" ] || [ -L "$link" ]; then

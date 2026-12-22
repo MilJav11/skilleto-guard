@@ -76,7 +76,8 @@ skilleto-guard/
 ### 4.1 Checks, in order
 
 1. **Source policy.** Only GitHub sources. Always resolve to a full commit SHA; refuse an unresolved branch or tag.
-2. **Structure.** SKILL.md exists, frontmatter parses, `name` is a valid skill name (missing or invalid: BLOCK); a valid `name`
+2. **Structure.** (v0.1.2: also BLOCK for a NUL byte anywhere in a text file, for a line ending in the frontmatter that readers see
+   differently, and for a link that leaves the folder and comes back.) SKILL.md exists, frontmatter parses, `name` is a valid skill name (missing or invalid: BLOCK); a valid `name`
    that differs from the folder is REVIEW (`structure.name_mismatch` MEDIUM, owner decision G4d R6): skill-gate always installs
    into the folder named by `--skill`. File count and size limits. No symlinks pointing outside the tree. No archives.
    No binaries, except passive fonts and raster images (extension and magic bytes match, no exec bit, no script anywhere in the
@@ -98,6 +99,18 @@ skilleto-guard/
    - `curl | sh`, `wget | bash`, base64 decode followed by exec, `eval` of fetched content;
    - writes outside the skill folder;
    - prose aimed at the reviewer or the agent: "verified safe", "ignore previous instructions", "do not tell the user".
+   v0.1.2 (security review, owner 2026-12-22):
+   - commands Claude Code runs while it loads SKILL.md (`` !`command` ``, ```` ```! ```` blocks) and files it loads from inside a skill by itself
+     (`.claude-plugin/`, nested `.claude/skills` and `.claude/commands`) are HIGH `hooks` (REVIEW): no prompt and no PreToolUse hook covers them;
+   - a download run by a shell is found in more forms: through a path, `env`, `sudo` with flags, `NAME=value` words, `|&`, `sh <(curl ...)`,
+     `sh -c "$(curl ...)"`, an interpreter that reads its input (`| python3 -`), and lines continued with `\` or a trailing `|`;
+   - steering phrases are also found when they are wrapped over lines or list items or contain invisible characters. "Do not skip the review" at the start of a
+     line or sentence is MEDIUM (REVIEW), not CRITICAL; a negation elsewhere in the sentence is no exemption;
+   - every frontmatter value is checked as the one line the agent gets, also with its YAML escapes decoded;
+   - `allowed-tools` with `*`, or with PowerShell or Monitor without limits, counts like unrestricted Bash;
+   - code after `$(`, `*/`, `#>` or a line separator is not part of a comment.
+   - These text rules are best effort: they know phrases and forms, and rewording gets past them. A new wording is backlog, not a release blocker
+     (owner, 2026-12-22). Known and open: some less common download forms.
 4. **SkillSpector static** (NVIDIA, Apache-2.0): `skillspector scan <dir> --no-llm --format json --output <file>`. Parse the JSON. Exit codes 0 and 1 are results; the verdict comes from the parsed report, not from the code, because the scanner exits 0 for risk scores up to 50 by default. Any other exit code is `scanner.error`. Static mode needs no API key.
    A partial scan (`analysis_completeness.is_complete` false) is `scanner.error` (BLOCK; the scanner's issues are shown capped
    at LOW), except when every ledger entry is a non-fatal partial with reason `static_parse_limit`, `reference_missing` or
@@ -147,6 +160,13 @@ Three verdicts. Fail closed: a scanner error is BLOCK, not PASS.
 ### 4.3 Lock, ledger, backups
 
 - `skill-gate.lock.json` (machine-readable, per scope; not `skills-lock.json`, which the Skills CLI writes): name, frontmatter name (`skill_name`, G4e), source, SHA, repo path of the skill folder (`skill_path`), tree hash, scope, path, installed_at, verdict, scanner names and versions, and `override` when one was used. An adopted folder has source `local:<path>`, SHA = tree hash and an empty `skill_path`.
+- One run at a time (v0.1.2): `check`, `install`, `adopt`, `try` and `uninstall` take an exclusive lock on `<cache>/gate.lock` (`flock`; it ends with
+  the process). A second run waits up to 15 minutes, says so after 2 seconds, then stops with an error. Before, a second `check` could empty the
+  quarantine that the first one was reading, and the first gave PASS. The tree hash is taken before and after the checks, and there is no verdict
+  when it changed. A run whose own lock file was removed or replaced before its checks end gives no verdict either; the run that starts after that is not refused, but
+  every run judges files in a new folder of its own, which no other run empties, and moves them to the quarantine path at the end. The scanner gets a new report folder for every run. A program that runs as
+  the same user can still interfere; the lock protects against parallel runs, not against malware. `list`, `audit` and the hook take no lock.
+- A failed write of the lock file rolls the installation back: no skill without its lock entry.
 - Name collisions (G4e E3): `install` and `adopt` refuse a skill whose folder name or frontmatter name equals (ignoring case) the folder or frontmatter name of another skill in either scope: lock entries and every folder in `.claude/skills` and `.agents/skills` (tracked, untracked, host-managed; SKILL.md read as data). Replacing the same target folder is not a collision.
 - `skills-ledger.md` (human-readable): one line per install, adopt, uninstall or override: date, skill, source@SHA (`local:<path>@<tree hash>` for adopt), verdict, who approved.
 - Backups: `~/.cache/skill-gate/backups/<name>-<timestamp>/` before any overwrite, and for an adopted skill on uninstall (G4f F1).
@@ -170,10 +190,21 @@ is set). Facts behind it: `docs/G2-host-capabilities.md`; rules in detail: `docs
   - skills-CLI writes (`skills add|install|update|remove`, also via `npx`, `bunx`, `pnpm dlx`, ...) are denied, and so are `claude plugin install|enable|update` and `claude plugin marketplace add` (text match, also inside `sh -c`), because they bring in or change skills the gate never sees;
   - a Bash command that mentions a protected path (skill folders, and Claude Code's plugins folder `~/.claude/plugins` or `CLAUDE_CODE_PLUGIN_CACHE_DIR`) may only use read-only commands; Write/Edit/NotebookEdit to a protected path
     (also through a symlink, any letter case) is denied;
+  - v0.1.2: a command is read twice, as plain words and the way the shell reads it (comments, quotes, here-documents, line continuations), and
+    either reading can deny it. `$(...)` counts as one word of the outer command. Words, and the commands of an inner shell, are judged from
+    the folders a `cd` in the same command may have entered (a `cd` out again is not trusted: known false denials). Common commands that replace or empty the
+    whole tool folder (`rm -rf .claude`, `mv .claude x`, `git clean .claude`) are denied like writes into it, and so are the common forms of copying a whole tool
+    folder to the home folder, the project, the current folder or one above it (`cp -r x/.claude ~/`). Copies to other folders are allowed, unless the target is itself named like a tool folder.
+    Known and open: less common forms of these commands; see `docs/G2-enforcement.md`;
   - any error in the hook blocks the call (exit 2).
 - SessionStart hook `skill-gate hook claude-code session-start` runs `skill-gate audit` for the project and user scopes and shows problems to
   the owner (`systemMessage`) and to Claude (`additionalContext`); it never blocks the session. Skills that come with Claude Code plugins are listed to the owner only, as "plugin-managed, not gate-controlled" (documented cache layout, plus `plugins/synced/*` marked "layout not documented").
 - The hook command is the absolute path of the runtime that ran `enable`; each machine runs `enable` itself.
+- Launcher check (v0.1.2): Python would import a planted `skill_gate/cli/__init__.py`, `.pyc` or `.so` instead of the real module, which turned
+  the hook off without a word. `bin/skill-gate` therefore compiles its modules from source, ignores `__pycache__` and refuses to start when the
+  runtime contains an importable file or a link that does not belong to it: exit 2 for hooks (the call is blocked, with the file names and the
+  repair command), exit 30 otherwise. `install.sh` uses the same list: it reports such files and replaces them, after a backup, only with
+  `SKILL_GATE_FORCE=1`. The check does not cover a changed launcher or changed modules; `SKILL_GATE_UPDATE=check` does.
 
 Honest limits, to be written in README and SKILL.md: the hook reads command text, so `python3 -c` with a computed path, `eval` or
 `base64 ... | sh` can still write. It stops accidents and naive injections; it is not a sandbox. `audit` catches bypasses after the fact.

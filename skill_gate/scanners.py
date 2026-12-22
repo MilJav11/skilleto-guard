@@ -348,9 +348,11 @@ def run_skillspector(skill_dir, command: str, timeout: int, runner: Runner, work
         text = out_file.read_text(encoding="utf-8")
     except OSError:
         return _error_result(scanner, "unexpected skillspector report: no output file")
+    except UnicodeDecodeError:
+        return _error_result(scanner, "unexpected skillspector report: output is not valid UTF-8")
     try:
         data = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return _error_result(scanner, "unexpected skillspector report: output is not valid JSON")
     completeness = data.get("analysis_completeness") if isinstance(data, dict) else None
     allowed = _allowed_reasons(completeness, is_passive_asset)
@@ -397,4 +399,8 @@ def run_skillspector(skill_dir, command: str, timeout: int, runner: Runner, work
             return ScanResult(findings=[partial, *findings], scanner=scanner)
         error = _finding("scanner.error", "CRITICAL", "scanner_error", _partial_message(partial_reasons))
         return ScanResult(findings=[error, *[_cap(f) for f in findings]], scanner=scanner)
+    if completeness.get("scope_exclusions") and not _exclusions_are_assets(completeness, is_passive_asset):
+        # "Complete" covers only the files in scope: a skipped file nobody verified must not end in PASS.
+        message = f"the scanner left files out of its scope: {str(completeness['scope_exclusions'])[:300]}"
+        findings = [_finding("scanner.partial", "MEDIUM", "scanner_partial", message), *findings]
     return ScanResult(findings=findings, scanner=scanner)

@@ -6,6 +6,7 @@ import io
 import re
 import shutil
 import tarfile
+import zlib
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -136,9 +137,9 @@ def fetch_skill(source: Source, sha: str, name: str, dest, download, max_bytes: 
     data = download(archive_url(source, sha), max_bytes)
     try:
         tar = tarfile.open(fileobj=io.BytesIO(data), mode="r:gz")
-    except (tarfile.TarError, EOFError, OSError) as exc:
-        raise UnsafeArchiveError(f"download is not a gzip tar archive: {exc}") from exc
-    members = tar.getmembers()
+        members = tar.getmembers()  # reads the whole archive: a cut download fails here
+    except (tarfile.TarError, EOFError, OSError, zlib.error) as exc:
+        raise UnsafeArchiveError(f"download is not a complete gzip tar archive: {exc}") from exc
     if len(members) > _MAX_ARCHIVE_MEMBERS:
         raise SourceError(
             f"repository archive has {len(members)} entries, more than skill-gate reads ({_MAX_ARCHIVE_MEMBERS}); pick a smaller source"
@@ -190,7 +191,7 @@ def fetch_skill(source: Source, sha: str, name: str, dest, download, max_bytes: 
     except BaseException as exc:
         # Review fix (Claude): clean up after ANY failure (spec), not only tarfile errors.
         shutil.rmtree(dest, ignore_errors=True)
-        if isinstance(exc, (tarfile.FilterError, tarfile.TarError, OSError, KeyError)):
+        if isinstance(exc, (tarfile.FilterError, tarfile.TarError, EOFError, OSError, KeyError, zlib.error)):
             raise UnsafeArchiveError(f"unsafe archive: {exc}") from exc
         raise
     return repo_path

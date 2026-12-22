@@ -74,7 +74,8 @@ def _check_skill_md(root: Path, expected_name: str, report: StructureReport) -> 
         )
         return
     try:
-        text = skill_path.read_text(encoding="utf-8")
+        # Not read_text(): it turns a lone "\r" into a newline, so the parser would see lines the file does not have.
+        text = skill_path.read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError):
         report.findings.append(
             Finding("structure.frontmatter", "CRITICAL", "structure", "SKILL.md is not valid UTF-8", file="SKILL.md")
@@ -135,8 +136,14 @@ def _check_symlink(root: Path, root_resolved: Path, entry_path: str, report: Str
         )
         return
     parent = os.path.dirname(full)
-    resolved = (Path(parent) / target).resolve()
-    if not resolved.is_relative_to(root_resolved):
+    try:
+        # The text of the target must stay inside too: "../../x/skill/f" resolves inside this copy of the folder, but not
+        # once the folder lies somewhere else.
+        inside = os.path.normpath(os.path.join(os.path.dirname(entry_path), target)).split(os.sep)[0] != ".."
+        inside = inside and (Path(parent) / target).resolve().is_relative_to(root_resolved)
+    except (OSError, RuntimeError):  # a symlink loop
+        inside = False
+    if not inside:
         report.findings.append(
             Finding("structure.symlink_escape", "CRITICAL", "structure", f"symlink target {target!r} resolves outside the skill root", file=entry_path)
         )
@@ -302,10 +309,10 @@ def check_structure(root: Path, expected_name: str, limits: dict) -> StructureRe
                 Finding("structure.binary", "CRITICAL", "structure", "file cannot be read", file=entry.path)
             )
             continue
-        if b"\x00" in data[:8192]:
+        if b"\x00" in data:  # anywhere: rules.py skips such a file
             if not is_asset:
                 report.findings.append(
-                    Finding("structure.binary", "CRITICAL", "structure", "NUL byte in the first 8192 bytes", file=entry.path)
+                    Finding("structure.binary", "CRITICAL", "structure", "the file contains a NUL byte", file=entry.path)
                 )
             continue
         try:

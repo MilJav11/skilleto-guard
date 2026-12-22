@@ -6,12 +6,15 @@ through ``Runtime`` so unit tests need no network and no scanner binary.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import os
 import shlex
 import shutil
 import stat
-from collections.abc import Callable
+import tempfile
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -24,7 +27,7 @@ from . import scanner_pin
 from .rules import scan_rules
 from .scanners import run_skillspector
 from .source import fetch_skill, parse_source, resolve_sha
-from .state import append_ledger, load_lock, make_backup, save_lock
+from .state import append_ledger, exclusive, holds_lock, load_lock, make_backup, save_lock
 from .structure import check_structure
 from .treehash import tree_hash
 from .try_project import TRY_BASE, check_try_target, discard_try_project, make_try_project
@@ -102,6 +105,22 @@ class CheckResult:
         }
 
 
+def _serialized(operation):
+    """Run one gate operation at a time per cache folder (state.exclusive says why)."""
+    @functools.wraps(operation)
+    def run(*args, **kwargs):
+        rt = next(value for value in (*args, *kwargs.values()) if isinstance(value, Runtime))
+        with exclusive(rt.paths.cache):
+            return operation(*args, **kwargs)
+    return run
+
+
+def _check_ledger_user(rt: Runtime) -> None:
+    """Before anything is written: a user name the ledger refuses must not stop an install half way."""
+    if any(ch in rt.user for ch in "|\n\r"):
+        raise GateError(f"the ledger cannot record the user name {rt.user!r}; nothing was changed")
+
+
 def make_token(name: str, sha: str, tree_hash: str) -> str:
     digest = hashlib.sha256(f"skill-gate-v1\0{name}\0{sha}\0{tree_hash}".encode("utf-8")).hexdigest()
     return "sg1-" + digest[:32]
@@ -124,6 +143,31 @@ def _contained_dir(path: Path, base: Path) -> Path:
     if path.parent.resolve() != base.resolve() / relative.parent:
         raise GateError(f"refusing to use {path}: a symlink below {base} redirects it")
     return path
+
+
+def _clear(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.exists():
+        shutil.rmtree(path)
+
+
+@contextmanager
+def _own_folder(final: Path, rt: Runtime) -> Iterator[Path]:
+    """A folder that only this run knows, moved to `final` when the checks are done. Two runs can overlap when someone deletes the
+    lock file: the older one may then empty `final`, but never the files the newer one is judging. `final` is only for
+    reading and copying; install compares the tree hash of its copy with the checked one."""
+    _clear(_contained_dir(final, rt.paths.cache))
+    with tempfile.TemporaryDirectory(dir=final.parent, prefix="run-", ignore_cleanup_errors=True) as work:
+        folder = Path(work) / final.name
+        yield folder
+        if folder.exists():
+            try:
+                _clear(final)
+                folder.chmod(stat.S_IMODE(folder.stat().st_mode) | stat.S_IRWXU)  # a read-only folder cannot be moved
+                folder.rename(final)
+            except OSError as error:
+                raise GateError(f"cannot replace {final}: {error}; run the command again") from None
 
 
 def _no_links(rt: Runtime, scope: str, target: Path, project_path: Path, files: tuple[Path, ...]) -> None:
@@ -267,34 +311,29 @@ def _check_folder(folder: Path, name: str, rt: Runtime, scan_key: str) -> tuple[
     scanners: list[dict] = []
     spector = rt.policy["scanners"]["skillspector"]
     if spector["required"]:
-        workdir = _contained_dir(rt.paths.cache / "scan" / scan_key, rt.paths.cache)
-        if workdir.is_symlink():
-            workdir.unlink()
-        if workdir.exists():
-            shutil.rmtree(workdir)
-        workdir.mkdir(parents=True)
-        result = run_skillspector(folder, spector["command"], spector["timeout_seconds"], rt.scanner_runner, workdir,
-                                 spector["pin"], rt.scanner_identity,
-                                 hidden_text=lambda rel: hidden_text_problem(folder, rel, rt.policy["limits"]["max_file_bytes"]),
-                                 is_passive_asset=lambda rel: rel in report.assets)
+        # A new folder per run: a scanner left over from a killed run must not supply this run's report.
+        scans = _contained_dir(rt.paths.cache / "scan" / scan_key, rt.paths.cache).parent
+        with tempfile.TemporaryDirectory(dir=scans, prefix=f"{scan_key}-", ignore_cleanup_errors=True) as workdir:
+            result = run_skillspector(folder, spector["command"], spector["timeout_seconds"], rt.scanner_runner, workdir,
+                                      spector["pin"], rt.scanner_identity,
+                                      hidden_text=lambda rel: hidden_text_problem(folder, rel, rt.policy["limits"]["max_file_bytes"]),
+                                      is_passive_asset=lambda rel: rel in report.assets)
         findings.extend(result.findings)
         scanners = [result.scanner]
+    if tree_hash(folder) != digest:  # the verdict must belong to the files the token names
+        raise GateError(f"{folder} changed while it was being checked; run the command again")
+    if not holds_lock(rt.paths.cache):  # a second run could have emptied the folder and filled it with the same files
+        raise GateError(f"the lock file in {rt.paths.cache} was removed during the check; run the command again")
     return findings, digest, files, urls, scanners, skill_name
 
 
+@_serialized
 def check(source_text: str, name: str, rt: Runtime, path: str | None = None) -> CheckResult:
     validate_skill_name(name)
     src = parse_source(source_text)
     sha = resolve_sha(src, rt.ls_remote)
 
-    quarantine = _contained_dir(rt.paths.quarantine(sha, name), rt.paths.cache)
-    if quarantine.is_symlink() or quarantine.exists():
-        if quarantine.is_symlink() or not quarantine.is_dir():
-            quarantine.unlink()
-        else:
-            shutil.rmtree(quarantine)
-    quarantine.parent.mkdir(parents=True, exist_ok=True)
-
+    quarantine = rt.paths.quarantine(sha, name)
     findings: list[Finding] = []
     skill_path = ""
     digest = ""
@@ -302,13 +341,13 @@ def check(source_text: str, name: str, rt: Runtime, path: str | None = None) -> 
     urls: list[str] = []
     scanners: list[dict] = []
     skill_name: str | None = None
-    try:
-        skill_path = fetch_skill(src, sha, name, quarantine, rt.download, rt.policy["limits"]["max_download_bytes"],
-                                 path=path)
-    except UnsafeArchiveError as error:
-        findings.append(Finding("source.unsafe_archive", "CRITICAL", "structure", str(error)))
-    else:
-        findings, digest, files, urls, scanners, skill_name = _check_folder(quarantine, name, rt, f"{sha}-{name}")
+    with _own_folder(quarantine, rt) as folder:
+        try:
+            skill_path = fetch_skill(src, sha, name, folder, rt.download, rt.policy["limits"]["max_download_bytes"], path=path)
+        except UnsafeArchiveError as error:
+            findings.append(Finding("source.unsafe_archive", "CRITICAL", "structure", str(error)))
+        else:
+            findings, digest, files, urls, scanners, skill_name = _check_folder(folder, name, rt, f"{sha}-{name}")
 
     findings = collapse_findings(findings)
     verdict = evaluate(findings, rt.policy)
@@ -332,6 +371,7 @@ def check(source_text: str, name: str, rt: Runtime, path: str | None = None) -> 
     )
 
 
+@_serialized
 def install(source_text: str, name: str, scope: str, token: str, rt: Runtime, project, accept_review: bool = False,
             path: str | None = None, override: str | None = None) -> dict:
     reason = validate_override_reason(override) if override is not None else None
@@ -357,6 +397,7 @@ def install(source_text: str, name: str, scope: str, token: str, rt: Runtime, pr
 def _install_checked(result: CheckResult, scope: str, rt: Runtime, project, accept_review: bool,
                      reason: str | None) -> dict:
     """Install an already checked and accepted result into `project` (shared by install and try)."""
+    _check_ledger_user(rt)
     name = result.name
     project_path = Path(project).resolve()
     target = rt.paths.skill_dir(scope, name, project_path)
@@ -413,7 +454,13 @@ def _install_checked(result: CheckResult, scope: str, rt: Runtime, project, acce
         entry["override"] = {"reason": reason, "user": rt.user, "at": installed_at,
                              "rules": sorted({f.rule for f in result.verdict.blocking})}
     lock["skills"][name] = entry
-    save_lock(lock_path, lock)
+    try:
+        save_lock(lock_path, lock)
+    except BaseException as error:
+        rollback()  # never a skill without its lock entry
+        if not isinstance(error, OSError):
+            raise
+        raise GateError(f"cannot write {lock_path}: {error}; installation rolled back") from None
     if reason is not None:
         note = f"override: {reason}"
     else:
@@ -423,6 +470,7 @@ def _install_checked(result: CheckResult, scope: str, rt: Runtime, project, acce
     return entry
 
 
+@_serialized
 def try_skill(source_text: str, name: str, rt: Runtime, path: str | None = None, accept_review: bool = False,
               base=None) -> dict:
     """Check a skill and install it into a new throwaway project under TRY_BASE (G4f F2).
@@ -455,6 +503,7 @@ def try_skill(source_text: str, name: str, rt: Runtime, path: str | None = None,
             "cleanup": f"rm -rf {shlex.quote(str(project))}"}
 
 
+@_serialized
 def adopt(path_text: str, rt: Runtime, project, token: str | None = None, accept_review: bool = False,
           override: str | None = None) -> dict:
     """Register a local skill folder in place (G4e): it must lie directly in `<project>/.claude/skills/<name>` or
@@ -462,6 +511,7 @@ def adopt(path_text: str, rt: Runtime, project, token: str | None = None, accept
     need the token of a refused run plus --accept-review / --override. Nothing is written before the decision.
     """
     reason = validate_override_reason(override) if override is not None else None
+    _check_ledger_user(rt)
     project_path = Path(project).resolve()
     folder = Path(os.path.abspath(path_text))
     name = folder.name
@@ -497,16 +547,12 @@ def adopt(path_text: str, rt: Runtime, project, token: str | None = None, accept
         raise GateError(f"{name!r} is already in the {scope} lock; refusing to adopt it again")
 
     digest = tree_hash(target)
-    copy = _contained_dir(rt.paths.cache / "adopt" / name, rt.paths.cache)
-    if copy.is_symlink() or copy.is_file():
-        copy.unlink()
-    elif copy.exists():
-        shutil.rmtree(copy)
-    shutil.copytree(target, copy, symlinks=True)
-    if tree_hash(copy) != digest:
-        raise GateError(f"the copy of {target} changed during the copy; refusing to adopt")
-
-    findings, copy_digest, files, urls, scanners, skill_name = _check_folder(copy, name, rt, f"adopt-{name}")
+    copy = rt.paths.cache / "adopt" / name
+    with _own_folder(copy, rt) as folder_copy:
+        shutil.copytree(target, folder_copy, symlinks=True)
+        if tree_hash(folder_copy) != digest:
+            raise GateError(f"the copy of {target} changed during the copy; refusing to adopt")
+        findings, copy_digest, files, urls, scanners, skill_name = _check_folder(folder_copy, name, rt, f"adopt-{name}")
     findings = collapse_findings(findings)
     verdict = evaluate(findings, rt.policy)
     blockers = override_blockers(findings, rt.policy) if verdict.verdict == "BLOCK" else ()
@@ -566,6 +612,7 @@ def adopt(path_text: str, rt: Runtime, project, token: str | None = None, accept
     return entry
 
 
+@_serialized
 def uninstall(name: str, scope: str, rt: Runtime, project) -> dict:
     project_path = Path(project).resolve()
     expected = rt.paths.skill_dir(scope, name, project_path)
@@ -578,8 +625,10 @@ def uninstall(name: str, scope: str, rt: Runtime, project) -> dict:
         raise GateError(f"{name!r} is not in the {scope} lock; refusing to remove anything")
     if entry.get("path") != str(expected):
         raise GateError(f"lock entry path does not match the expected path {expected}; refusing to remove anything")
-    source = entry.get("source")
-    if isinstance(source, str) and source.startswith("local:"):
+    if not all(isinstance(entry.get(field), str) for field in ("source", "sha", "verdict")):
+        raise GateError(f"the lock entry of {name!r} is incomplete; refusing to remove anything")
+    _check_ledger_user(rt)
+    if entry["source"].startswith("local:"):
         return _uninstall_adopted(name, scope, entry, expected, lock, lock_path, ledger_path, rt)
 
     if expected.exists():

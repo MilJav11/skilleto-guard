@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "deny": [
+      "Bash(vibe)",
+      "Bash(vibe *)",
+      "Bash(ai-safe *)"
+    ]
+  }
+}

@@ -169,7 +169,7 @@ def _print_summary(result, stderr) -> str:
     verdict = result.verdict.verdict
     print(f"verdict: {verdict}", file=stderr)
     print(f"source: {result.source}@{result.sha}", file=stderr)
-    print(f"skill: {result.skill_path}", file=stderr)
+    print(_safe(f"skill: {result.skill_path}"), file=stderr)  # a folder name may hold a newline
     if not (verdict == "BLOCK" and not result.overridable):
         print(f"token: {result.token}", file=stderr)
     for category, findings in result.verdict.groups.items():

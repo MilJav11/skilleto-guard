@@ -1,8 +1,76 @@
 #!/usr/bin/env -S python3.12 -I
-import sys
+# Never run cached bytecode from the runtime: a planted .pyc in __pycache__ is outside the install manifest. No file can
+# exist below os.devnull, so Python compiles skill_gate from its .py files on every start and writes nothing. The prefix is
+# process-wide, so the standard library modules skill_gate needs are imported first, from their own cache (start time only).
+import argparse, dataclasses, datetime, getpass, hashlib, ipaddress, json, os, shlex  # noqa: E401, F401
+import shutil, subprocess, sys, tarfile, tempfile, textwrap, typing, unicodedata, urllib.request  # noqa: E401, F401
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from skill_gate.cli import main
+sys.dont_write_bytecode = True
+sys.pycache_prefix = os.devnull
+
+ROOT = Path(__file__).resolve().parent.parent
+MANIFEST = ROOT / ".skill-gate-sha256"  # written by install.sh; a source checkout has none
+HOOK = sys.argv[1:2] == ["hook"]
+IMPORTABLE = (".py", ".pyc", ".so", ".pyd", ".dll", ".dylib")  # whatever the platform, on any file system case
+
+
+def refuse(reason):
+    """Exit 2 is the only code with which a Claude Code hook blocks; the CLI uses its "could not finish" code."""
+    print(f"skill-gate: refusing to start: {reason}", file=sys.stderr)
+    raise SystemExit(2 if HOOK else 30)
+
+
+def unexpected(top, expected):
+    """Files below `top` that Python could import instead of, or next to, the real modules. A package folder or a .so wins
+    over the .py file of the same name, so one planted file can switch the hook off. A symlink can lead to either."""
+    found, folders = [], [top]
+    while folders:
+        for entry in os.scandir(folders.pop()):
+            path = os.path.relpath(entry.path, ROOT)
+            # __pycache__ (v0.1.1 left one) is never read, see above; runtime-backups holds old versions; a module name cannot
+            # start with a dot (an editor's lock file).
+            if entry.name == "__pycache__" or entry.name.startswith(".") or path == "runtime-backups":
+                continue
+            if entry.is_symlink():
+                if entry.is_dir() or entry.name.lower().endswith(IMPORTABLE):
+                    found.append(path)
+            elif entry.is_dir():
+                folders.append(entry.path)
+            elif entry.name.lower().endswith(IMPORTABLE) and path not in expected:
+                found.append(path)
+    return sorted(found)
+
+
+try:
+    installed = MANIFEST.exists()
+    if installed:
+        lines = MANIFEST.read_text(encoding="utf-8").splitlines()
+        planted = unexpected(ROOT, {line[66:] for line in lines})
+    else:  # a checkout may gain modules; nothing but plain skill_gate/*.py files belongs there
+        planted = unexpected(ROOT / "skill_gate", {f"skill_gate/{p.name}" for p in (ROOT / "skill_gate").glob("*.py")})
+except (OSError, ValueError) as error:
+    refuse(f"cannot check the files in {str(ROOT)!r}: {error}")
+if planted:
+    shown = "".join(f"\n  {name!a}" for name in planted[:20]) + (f"\n  ... and {len(planted) - 20} more" if len(planted) > 20 else "")
+    if installed:
+        refuse(f"files in {str(ROOT)!r} are not part of the installed version and could replace its code:{shown}\n"
+               "To recover, in your own terminal (not through an agent), run the install.sh of the skilleto-guard release you use:\n"
+               "  SKILL_GATE_UPDATE=1 SKILL_GATE_FORCE=1 sh install.sh\n"
+               "It moves these files into runtime-backups/ and installs clean ones; your lock and ledger stay.")
+    refuse(f"files in the source checkout {str(ROOT)!r} could replace its code:{shown}\n"
+           "Look at them, then delete or move them; only plain .py files belong in skill_gate/.")
+
+# Only the package itself comes from the runtime folder: with the folder left on sys.path, a json.py in it would be found by
+# a later `import json`.
+try:
+    sys.path.insert(0, str(ROOT))
+    import skill_gate
+    sys.path.remove(str(ROOT))
+    from skill_gate.cli import main
+except Exception as error:  # noqa: BLE001 - an exit code other than 2 would let the tool call through
+    if not HOOK:
+        raise
+    refuse(f"cannot load skill-gate: {type(error).__name__}: {error}")
 
 raise SystemExit(main())

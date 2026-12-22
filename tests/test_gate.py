@@ -1206,7 +1206,7 @@ class UninstallAdoptedTest(GateTestCase):
             uninstall("clean", "project", self.runtime(), self.project)
         self.assertIn("ledger", str(caught.exception))
         self.assertTrue(folder.is_dir())
-        self.assertFalse((self.tmp / "cache|x").exists())
+        self.assertEqual([p.name for p in (self.tmp / "cache|x").iterdir()], ["gate.lock"])  # only the run lock
         self.assertEqual(self.lock(), lock_before)
 
     def test_file_in_place_of_the_folder_is_refused(self):

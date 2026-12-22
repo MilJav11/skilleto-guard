@@ -52,6 +52,13 @@ Every side effect (network, git, subprocess, clock, user name) is injected, so u
   `key: value` gives a stripped scalar with one pair of matching surrounding quotes removed; `key:` (or `key: |`, `key: >`, `key: >-`, `key: |-`) followed by
   indented lines gives the indented block, dedented, joined with `\n`. Blank lines inside a block are kept. Comment lines (`#`) at top level are skipped.
   A non-indented line that is not `key:` raises. Duplicate keys raise. Keys match `[A-Za-z0-9_-]+`.
+- v0.1.2 (replaces the scalar rule above; tests: `tests/test_frontmatter_scalars.py`): plain, single- and double-quoted scalars may continue on
+  indented lines and are folded as in YAML; double-quote escapes are decoded. Invariant: a non-blank line at column 0 is always a key, a comment or an
+  error, never part of a value, so no top-level key is hidden. Refused: unclosed quotes, text after a closing quote, a tab in the indentation,
+  other line breaks and control characters (lone CR, U+0085, U+2028, U+2029, ...), values starting with `& * ! {`, a `[` list over several lines, headers other than
+  `| > |- >-`, unusual escapes, a continued plain value with `: ` or a comment, and, inside `hooks` and `allowed-tools`, aliases (matched by the
+  anchor's name, in any position), tags, and a quote left open that a lenient parser would close in a later line.
+  Nested blocks stay raw text; `rules.py` also checks them with escapes decoded, and every value folded into one line.
 - `body_after_frontmatter(text) -> str`.
 
 ### M2 `skill_gate/structure.py`

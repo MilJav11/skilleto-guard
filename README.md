@@ -17,6 +17,7 @@ code and tests.
 > [Limits](#limits)).
 
 Status: **v0.1, early.** Read [Limits](#limits) before you rely on it. Slovak version: [README.sk.md](README.sk.md).
+
 ## Quick start
 
 Needs `python3.12` (3.12 or newer), `git`, [`uv`](https://docs.astral.sh/uv/) (for the scanner), `curl` or `wget`, `tar`,
@@ -37,7 +38,7 @@ Do not pipe it from `curl` into `sh`: the gate itself flags that pattern. The sc
 | Variable | Effect |
 |---|---|
 | `SKILL_GATE_UPDATE=1` | update an existing install; `check` only reports |
-| `SKILL_GATE_FORCE=1` | replace a changed install, after a backup |
+| `SKILL_GATE_FORCE=1` | together with `SKILL_GATE_UPDATE=1`: replace a changed install, or one with unexpected files in it, after a backup |
 | `SKILL_GATE_COMMIT=<40-char sha>` | install this commit instead of the one pinned in the script |
 | `SKILL_GATE_SOURCE=<dir>` | install from a local checkout, no download |
 
@@ -97,7 +98,7 @@ and to use only this path; the CLI and hooks work without it. Copy it yourself (
 folders), then register it. Its own text is REVIEW (two MEDIUM scanner notes: read them):
 
 ```sh
-git clone --branch v0.1.1 --depth 1 https://github.com/MilJav11/skilleto-guard.git ~/tools/skilleto-guard
+git clone --branch v0.1.2 --depth 1 https://github.com/MilJav11/skilleto-guard.git ~/tools/skilleto-guard
 mkdir -p ~/my-project/.claude/skills && cp -r ~/tools/skilleto-guard/skills/skilleto-guard ~/my-project/.claude/skills/
 skill-gate adopt ~/my-project/.claude/skills/skilleto-guard --project ~/my-project
 ```
@@ -111,9 +112,10 @@ Run the `adopt` command that this prints, with `--token ... --accept-review`. Th
 1. **Pin.** Only GitHub sources. A branch or tag is resolved to a full commit SHA.
 2. **Quarantine.** The skill is downloaded to `~/.cache/skill-gate/quarantine/`, outside every skill folder, so no agent loads it.
    Archives are extracted with a strict filter.
-3. **Checks.** Structure (file limits, no symlink escape, no binaries except passive fonts and images), own rules (`curl | sh`,
-   secret paths, frontmatter hooks, text aimed at the reviewer such as "verified safe"), then SkillSpector in static mode
-   (`--no-llm`: no LLM call, no API key).
+3. **Checks.** Structure (file limits, no symlink escape, no binaries except passive fonts and images in a skill without scripts),
+   own rules (`curl | sh`, secret paths, frontmatter hooks, commands that Claude Code runs while it loads the skill, plugin files and
+   nested skills inside the folder, text aimed at the reviewer such as "verified safe"), then SkillSpector in static mode (`--no-llm`:
+   no LLM call, no API key).
 4. **Token.** It is bound to the SHA and the tree hash. `install` fetches again and refuses if anything changed.
 5. **Install.** Copy into `.claude/skills/`, write `skill-gate.lock.json` and `skills-ledger.md`. Backups go to
    `~/.cache/skill-gate/backups/`.
@@ -121,7 +123,7 @@ Run the `adopt` command that this prints, with `--token ... --accept-review`. Th
 | Verdict | Meaning | Next step |
 |---|---|---|
 | **PASS** | no findings above LOW. It means "no known red flags", **never "safe"**. | `install` |
-| **REVIEW** | findings you must read (network scripts, frontmatter hooks, MEDIUM or HIGH notes). | `install ... --accept-review` after you read them |
+| **REVIEW** | findings you must read (network scripts, frontmatter hooks, commands run on loading, MEDIUM or HIGH notes). | `install ... --accept-review` after you read them |
 | **BLOCK** | a CRITICAL finding, a HIGH one in a dangerous category, an unpinned source, or a scanner error. | no install; see the override below |
 
 The gate fails closed: a scanner error, a partial scan outside a short allow-list, or an unknown scanner rule at HIGH is a BLOCK,
@@ -195,8 +197,9 @@ notes](docs/G2-host-capabilities.md).
 
 skill-gate stops accidents and naive attacks. It is not a security boundary. Every claim above is meant within these limits.
 
-- **Not a sandbox.** The hook reads command text. `python3 -c` with a computed path, `eval`, or `base64 ... | sh` can still write
-  into a skill folder. `audit` finds such a bypass afterwards. The real boundary is your OS account, your review of diffs and the
+- **Not a sandbox.** The hook reads command text. `python3 -c` with a computed path, a script file, a folder name in a variable,
+  some commands nested inside another command, or `base64 ... | sh` can still write into a skill folder. So can an archive or a parent folder
+  that contains `.claude` when the command does not name it. The hook knows common plain commands, not every spelling. `audit` finds such a bypass afterwards. The real boundary is your OS account, your review of diffs and the
   human prompt.
 - **Credentials from the environment sent over the network are not caught.** Neither skill-gate's rules nor SkillSpector in static
   mode follow where data flows, so a script that reads a key from an environment variable and sends it out may get no finding.
@@ -204,6 +207,13 @@ skill-gate stops accidents and naive attacks. It is not a security boundary. Eve
   the API, with no finding. `rule.env_credential_network` (MEDIUM, REVIEW) is a warning, not a detector: it sees only a direct
   read of a variable whose name contains KEY, TOKEN, SECRET, PASSWORD or CREDENTIAL, in a script that uses the network. Always
   read the scripts of a REVIEW skill yourself.
+- **Text rules are best effort. Rewording gets past them.** The rules that read a skill's text (prose that steers the agent, commands that
+  download and run code, harmful code in scripts) compare it with known phrases and forms. Someone who writes the same thing in other words,
+  or puts code where the rules do not look for it, can get PASS. PASS means "no known red flag", not "safe". New wordings will keep
+  appearing and do not count as a security defect of skill-gate. What does not depend on wording: the pinned commit, the token and tree hash, the structure
+  rules, and your approval of every install. Read a skill before you use it, whatever the verdict.
+- **A pinned commit is not proof of the author.** GitHub serves the commits of forks under the parent's name, so
+  `trusted/repo@<sha>` can be a stranger's commit from an open pull request. Take the SHA from a branch or tag page of the repo itself.
 - **Plugin skills are outside the gate.** A skill that arrives through a Claude Code plugin (`/plugin`, typed by you) is invisible
   to hooks. `audit` can only list it as "plugin-managed, not gate-controlled".
 - **Host enforcement exists only for Claude Code**, and only after the workspace trust dialog.
@@ -224,15 +234,28 @@ Smaller known limits in v0.1:
 - **Repositories over 50 MB cannot be checked.** `check` downloads the whole repository archive; above `max_download_bytes` (50
   MB, in the policy) it stops and exits 30 with no verdict (seen on `heygen-com/hyperframes`, see Calibration). Nothing is
   installed.
-- **Python's bytecode cache in the runtime is not checked.** Running skill-gate writes `__pycache__/` into
-  `~/.local/share/skill-gate/`. The install manifest covers `.py` files only, so `SKILL_GATE_UPDATE=check` would not notice a
-  planted `.pyc`. With enforcement on, the hook denies an agent's writes to that folder.
+- **The runtime checks for extra files, not for changed ones.** Since v0.1.2 the launcher refuses to start when the runtime contains
+  an importable file or folder link that was not installed; the hook then blocks, and the message says how to recover.
+  `SKILL_GATE_UPDATE=check` lists such files too. `__pycache__/` is neither read nor written. A changed installed file is found only by
+  `SKILL_GATE_UPDATE=check`, and a program running as you can change the launcher itself. With enforcement on, the hook denies an
+  agent's writes to that folder.
+- **`audit` looks only at the top level of `.claude/skills` and `.agents/skills`**, not at `.claude/commands/` or at skill folders deeper in
+  the project, which Claude Code loads as well.
+- **The frontmatter parser reads a subset of YAML.** Since v0.1.2 plain and quoted values may continue on indented lines. Anything the
+  parser cannot read with certainty is a BLOCK that cannot be overridden, even when it is valid YAML: anchors, aliases, tags, `{...}`
+  as a value, a `[...]` list over several lines, a list that is not indented under its key, block headers such as `|+`, a comment inside
+  a continued value, mixed line endings, and unusual escapes.
+- **The `name` field must follow the Agent Skills form** (lowercase letters, digits, hyphens). Claude Code itself also accepts a title
+  such as `Ahrefs Automation`; here it is a BLOCK that cannot be overridden (92 skills of one repo in the check below).
+- **Security documentation can be blocked for good.** A skill that quotes an attack in `SKILL.md`, or decodes and runs base64 in an example,
+  looks like the attack.
 
 ## Calibration
 
 The rules were tuned on 14 checks of well-known public skills (anthropics/skills, obra/superpowers, mattpocock/skills,
 vercel-labs, Caveman) at fixed commits, run offline: 3 PASS, 5 REVIEW, 5 BLOCK that you can override after reading, and 1 not
-decidable without `--path` (two folders of that name). No trusted skill ends in a BLOCK that cannot be overridden. The fixture
+decidable without `--path` (two folders of that name). In this set no
+skill ends in a BLOCK that cannot be overridden. The fixture
 attacks of the test suite (prompt injection, hidden steering text, an exfiltration script, a symlink escape) stay BLOCK and cannot
 be overridden. This is a calibration on a small set, not a measured detection rate. A BLOCK on a famous skill means "read this
 first", not "this is malicious". The results are in the calibration table in [reports/HANDOFF_G4.md](reports/HANDOFF_G4.md); the
@@ -240,6 +263,20 @@ first", not "this is malicious". The results are in the calibration table in [re
 
 A later check of 5 popular skills from other repos, with no rule changed for it: 2 REVIEW, 2 overridable BLOCK, and 1 the gate
 could not check (archive over the 50 MB limit); none was PASS ([validation report](reports/G5c-validation.md)).
+
+For v0.1.2 the 14 checks and the 4 checkable skills of that later check were run again: no verdict changed. The new frontmatter
+parser was measured on [android/skills](https://github.com/android/skills) at commit `8e780adf75c2`. v0.1.1 refused 43 of its 44
+`SKILL.md` files because of a description continued on the next line; v0.1.2 reads all 44. Of 10 varied skills from there, v0.1.1 gave 9
+BLOCK (none could be overridden) and 1 REVIEW; v0.1.2 gives 3 PASS, 2 REVIEW, 3 BLOCK you can override and 2 you cannot: `android-cli`
+(tells the agent to run `curl ... | bash`) and `agp-9-upgrade` (a 9,955-character line in a reference file)
+([report](reports/V0.1.2.md)).
+
+A separate review before the release used 2,081 `SKILL.md` files (1,968 different ones) from 31 public repos of 31 owners at fixed
+commits. The parser read every one of them, and PyYAML read the same keys and values (compared without regard to white space). skill-gate's own
+rules, without the scanner, gave no finding above LOW on 1,667 of 1,967 skills; 152 were a BLOCK that cannot be overridden, 92 of them only because of the `name` form.
+The full check of 30 of them, one per repo, gave 6 PASS, 8 REVIEW, 11 BLOCK you can override and 4 you cannot; 1 was not checkable (an underscore
+in the folder name). We read the 6 that passed and found nothing harmful
+([same report](reports/V0.1.2.md), with the list of repos).
 
 ## Uninstall skill-gate
 
@@ -266,11 +303,15 @@ the output of `skill-gate check`. Do not paste secrets.
 
 ## How it was built
 
-Designed and reviewed with Claude Code. Parts of the code (scanner parsing, the structure checks, the CLI, the radar) were written
-by Mistral Large 4 through a guarded executor script that may change only allowed files; Claude reviewed every change. The
-security-critical core (the policy evaluator, the Claude Code hook, the scanner mapping and pin, the installer and the latest
-detection-rule changes) was written and reviewed by Claude. There are about 850 tests, mutation testing of the security-critical
-rules, and a human approval at every checkpoint.
+Designed and reviewed with Claude Code. Mistral models (Large 4, since v0.1.2 also 5 Flash) wrote the first version of most modules from
+Claude's specifications and tests: source download and archive handling, tree hash, frontmatter parser, structure checks, content rules
+(`rules.py`), scanner parsing, lock and ledger, check and install, Claude Code settings, CLI, radar, and the first launcher and installer.
+For v0.1.2 they also wrote parts of `rules.py` (the frontmatter values, and fixes after two reviews) and of `frontmatter.py`
+(continued lines). They worked through a guarded executor script that may change only allowed files. Claude reviewed every change and
+later extended or rewrote parts of these modules, among them many of the content rules, the launcher and the installer.
+The policy evaluator and data model, the Claude Code hook, the scanner mapping and pin, the `try` project and the hidden-character
+check were written by Claude.
+There are over 1,000 tests, mutation testing of the security-critical rules, and human approval before every release.
 
 ## More
 
