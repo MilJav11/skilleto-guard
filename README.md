@@ -233,8 +233,8 @@ skill-gate stops accidents and naive attacks. It is not a security boundary. Eve
 - **Upstream Skilleto in the same project.** With skill-gate enforcement on, the hook denies the original `skilleto` skill's
   installs (`npx skills add`) and uninstall (removing files in skill folders), and `audit` lists what it installed elsewhere as
   untracked. This skill answers to "Use skill-gate", not to Skilleto's trigger. An optional integration (Skilleto running `check`,
-  `install` and `uninstall` through skill-gate when it is installed) is under discussion with the upstream author and would
-  address this; it is not in Skilleto today.
+  `install` and `uninstall` through skill-gate when it is installed) is proposed in
+  [issue #2](https://github.com/sgtkingo/Skilleto/issues/2) and would address this; it is not in Skilleto today.
 
 Smaller known limits in v0.1:
 - **The tree hash ignores file modes.** A `chmod` after `check` changes neither the hash nor the token.

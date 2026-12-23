@@ -233,9 +233,9 @@ skill-gate zastaví nehody a naivné útoky. Nie je to bezpečnostná hranica. V
   osv.dev a offline sa vráti na vstavaný zoznam.
 - **Pôvodný Skilleto v tom istom projekte.** So zapnutým vynucovaním skill-gate hook zakáže inštalácie pôvodného skillu `skilleto`
   (`npx skills add`) aj jeho uninstall (mazanie súborov v priečinkoch so skillmi) a `audit` ukáže, čo nainštaloval inak, ako
-  nesledované. Tento skill reaguje na „Use skill-gate“, nie na spúšťač Skilleta. Rozriešila by to voliteľná integrácia, o ktorej
-  sa s autorom upstreamu rokuje (Skilleto by robilo `check`, `install` a `uninstall` cez skill-gate, ak je nainštalovaný); v
-  Skilleto zatiaľ nie je.
+  nesledované. Tento skill reaguje na „Use skill-gate“, nie na spúšťač Skilleta. Rozriešila by to voliteľná integrácia navrhnutá v
+  [issue #2](https://github.com/sgtkingo/Skilleto/issues/2) (Skilleto by robilo `check`, `install` a `uninstall` cez skill-gate,
+  ak je nainštalovaný); v Skilleto zatiaľ nie je.
 
 Menšie známe limity vo v0.1:
 - **Hash stromu ignoruje režimy súborov.** `chmod` po `check` nezmení ani hash, ani token.
