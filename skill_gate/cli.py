@@ -8,10 +8,13 @@ audit 0/1/30, radar 0/30, usage errors 2 (argparse SystemExit is not caught).
 from __future__ import annotations
 
 import argparse
+import errno
 import getpass
 import json
 import os
+import re
 import shlex
+import shutil
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -152,6 +155,22 @@ def radar_dir(env) -> Path:
     if isinstance(home, str) and home:
         return Path(home) / ".config" / "skill-gate" / "radar"
     raise GateError("HOME is not set, so the default radar folder is unknown; pass --sources, --seen and --out-dir")
+
+
+def _os_error_line(error: OSError) -> str:
+    """v0.1.3: one line for an operating system error, without a traceback or an errno number."""
+    if isinstance(error, shutil.Error) and error.args and isinstance(error.args[0], list) and error.args[0]:
+        source, _, why = error.args[0][0]  # copytree collects (source, target, reason) for everything it could not copy
+        reason = re.match(r"\[Errno \d+\] ([^:]+)", str(why))
+        error = OSError(errno.EIO, reason[1] if reason else "cannot copy", source)
+    reason = error.strerror if isinstance(error.strerror, str) and error.strerror else type(error).__name__
+    name = error.filename
+    if name is None:
+        path = str(error)[:300]
+    else:
+        path = os.fsdecode(name) if isinstance(name, (str, bytes, os.PathLike)) else str(name)  # str(): a file descriptor
+    return (f"skill-gate: {reason}: {path}; the command stopped before it finished; "
+            f"check the permissions and the free space there, then run it again")
 
 
 def _emit(obj: dict, stdout) -> None:
@@ -409,6 +428,9 @@ def main(argv=None, runtime_factory=None, stdout=None, stderr=None, stdin=None, 
         except GateError as error:
             print(f"skill-gate: {error}", file=stderr)
             return 30
+        except OSError as error:
+            print(_safe(_os_error_line(error)), file=stderr)
+            return 30
         return 0
 
     factory = runtime_factory or default_runtime
@@ -431,4 +453,7 @@ def main(argv=None, runtime_factory=None, stdout=None, stderr=None, stdin=None, 
         return 20
     except GateError as error:
         print(_safe(f"skill-gate: {error}"), file=stderr)
+        return 30
+    except OSError as error:
+        print(_safe(_os_error_line(error)), file=stderr)
         return 30

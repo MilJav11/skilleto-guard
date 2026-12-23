@@ -213,11 +213,12 @@ remove_new() {
   cut -c67- "$tmp/new" | while IFS= read -r file; do [ -z "$file" ] || rm -f "${runtime:?}/$file" || :; done
   rm -f "${runtime:?}/${manifest:?}"
 }
+# Names go through find -exec, not through lines: a planted name may hold a newline.
 restore_backup() {
-  (cd "$1" && find . ! -type d | sed 's|^\./||' | while IFS= read -r file; do
-     mkdir -p "$runtime/$(dirname "$file")"
-     mv "$1/$file" "$runtime/$file"
-   done)
+  (cd "$1" && find . ! -type d -exec sh -c '
+     to="$1"; failed=0; shift
+     for file; do mkdir -p "$to/${file%/*}" && mv "$file" "$to/$file" || failed=1; done
+     exit "$failed"' sh "$runtime" {} +) || fail "cannot restore all files of the previous version; the rest is in $1"
 }
 
 backup=""

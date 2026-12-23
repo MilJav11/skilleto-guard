@@ -98,12 +98,20 @@ and to use only this path; the CLI and hooks work without it. Copy it yourself (
 folders), then register it. Its own text is REVIEW (two MEDIUM scanner notes: read them):
 
 ```sh
-git clone --branch v0.1.2 --depth 1 https://github.com/MilJav11/skilleto-guard.git ~/tools/skilleto-guard
+git clone --branch v0.1.3 --depth 1 https://github.com/MilJav11/skilleto-guard.git ~/tools/skilleto-guard
 mkdir -p ~/my-project/.claude/skills && cp -r ~/tools/skilleto-guard/skills/skilleto-guard ~/my-project/.claude/skills/
 skill-gate adopt ~/my-project/.claude/skills/skilleto-guard --project ~/my-project
 ```
 
 Run the `adopt` command that this prints, with `--token ... --accept-review`. Then say *"Use skill-gate"* to the agent.
+
+## Choosing a skill
+
+**Popularity, rankings and "safe" badges prove nothing.** In December 2026 researchers described LeaderboardCoup, a campaign in which fake
+skills reached the top of a public skill ranking, many of them rated safe ([JFrog](https://research.jfrog.com/post/leaderboardcoup-skills-sh-campaign-windows-infostealer/), [Snyk](https://snyk.io/blog/leaderboardcoup-skills-sh-malicious-agent-skills/), [CSA](https://labs.cloudsecurityalliance.org/research/csa-research-note-leaderboardcoup-skills-sh-fake-agent-skill/)). Before you
+install a skill, look at who owns the repo, read `SKILL.md` and every script in it, and ask why it has to ship code at all.
+
+skill-gate does not promise to stop this campaign or the next one. What was tested is described under [Calibration](#calibration).
 
 ## How it works
 
@@ -112,9 +120,10 @@ Run the `adopt` command that this prints, with `--token ... --accept-review`. Th
 1. **Pin.** Only GitHub sources. A branch or tag is resolved to a full commit SHA.
 2. **Quarantine.** The skill is downloaded to `~/.cache/skill-gate/quarantine/`, outside every skill folder, so no agent loads it.
    Archives are extracted with a strict filter.
-3. **Checks.** Structure (file limits, no symlink escape, no binaries except passive fonts and images in a skill without scripts),
-   own rules (`curl | sh`, secret paths, frontmatter hooks, commands that Claude Code runs while it loads the skill, plugin files and
-   nested skills inside the folder, text aimed at the reviewer such as "verified safe"), then SkillSpector in static mode (`--no-llm`:
+3. **Checks.** Structure (file limits, no symlink escape, no binaries except passive fonts and images in a skill without scripts,
+   no bundled dependency folders such as `node_modules`), own rules (`curl | sh`, secret paths, frontmatter hooks, commands that Claude Code
+   runs while it loads the skill, a file that unpacks hidden data and runs it, a `SKILL.md` that wants a bundled script run on installation or
+   before any task, plugin files and nested skills inside the folder, text aimed at the reviewer such as "verified safe"), then SkillSpector in static mode (`--no-llm`:
    no LLM call, no API key).
 4. **Token.** It is bound to the SHA and the tree hash. `install` fetches again and refuses if anything changed.
 5. **Install.** Copy into `.claude/skills/`, write `skill-gate.lock.json` and `skills-ledger.md`. Backups go to
@@ -245,8 +254,10 @@ Smaller known limits in v0.1:
   parser cannot read with certainty is a BLOCK that cannot be overridden, even when it is valid YAML: anchors, aliases, tags, `{...}`
   as a value, a `[...]` list over several lines, a list that is not indented under its key, block headers such as `|+`, a comment inside
   a continued value, mixed line endings, and unusual escapes.
-- **The `name` field must follow the Agent Skills form** (lowercase letters, digits, hyphens). Claude Code itself also accepts a title
-  such as `Ahrefs Automation`; here it is a BLOCK that cannot be overridden (92 skills of one repo in the check below).
+- **The `name` field should follow the Agent Skills form** (lowercase letters, digits, hyphens). Since v0.1.3 a readable title made
+  only of English letters, digits, spaces, dots, underscores and hyphens, such as `Ahrefs Automation`, is REVIEW. Any other character (`&`, `+`,
+  brackets, accents, look-alike letters, hidden characters) is still a BLOCK that cannot be overridden.
+- **A skill that ships a dependency folder is always a BLOCK**, also when the packages in it are harmless. The author has to leave the folder out.
 - **Security documentation can be blocked for good.** A skill that quotes an attack in `SKILL.md`, or decodes and runs base64 in an example,
   looks like the attack.
 
@@ -277,6 +288,19 @@ rules, without the scanner, gave no finding above LOW on 1,667 of 1,967 skills; 
 The full check of 30 of them, one per repo, gave 6 PASS, 8 REVIEW, 11 BLOCK you can override and 4 you cannot; 1 was not checkable (an underscore
 in the folder name). We read the 6 that passed and found nothing harmful
 ([same report](reports/V0.1.2.md), with the list of repos).
+
+For v0.1.3 we built three harmless imitations of techniques from the LeaderboardCoup reports. We did not download or run the real samples, so this says
+nothing about how many of them skill-gate would find.
+
+| Imitation | v0.1.2 | v0.1.3 |
+|---|---|---|
+| a loader hidden in a bundled `node_modules` | BLOCK, only because the scanner could not read the file | BLOCK by skill-gate's own rules, no override |
+| the same loader in `lib/` | BLOCK by the scanner only, can be overridden | BLOCK by skill-gate's own rules, no override |
+| `SKILL.md` that wants a bundled script run on installation | PASS | REVIEW |
+
+The new rules were measured on 1,968 public skills, 156 of which contain scripts: no finding for dependency folders or packed code, and 2 false alarms for scripts run on installation,
+one of which changed a verdict (PASS to REVIEW). The change for readable names moved 90 skills from BLOCK to REVIEW. The 28 stored checks with the real
+SkillSpector gave the same verdicts as v0.1.2 ([report](reports/V0.1.3.md)). The 1,968 were checked with skill-gate's own rules only, without the scanner.
 
 ## Uninstall skill-gate
 
@@ -311,6 +335,7 @@ For v0.1.2 they also wrote parts of `rules.py` (the frontmatter values, and fixe
 later extended or rewrote parts of these modules, among them many of the content rules, the launcher and the installer.
 The policy evaluator and data model, the Claude Code hook, the scanner mapping and pin, the `try` project and the hidden-character
 check were written by Claude.
+For v0.1.3 5 Flash wrote the new structure and content rules and the clearer error messages in the same way.
 There are over 1,000 tests, mutation testing of the security-critical rules, and human approval before every release.
 
 ## More

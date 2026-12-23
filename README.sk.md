@@ -98,12 +98,20 @@ použiť len túto cestu; CLI a hooky fungujú aj bez neho. Skopíruj ho sám (h
 a potom ho zaregistruj. Jeho vlastný text vyjde ako REVIEW (dve poznámky skenera úrovne MEDIUM: prečítaj si ich):
 
 ```sh
-git clone --branch v0.1.2 --depth 1 https://github.com/MilJav11/skilleto-guard.git ~/tools/skilleto-guard
+git clone --branch v0.1.3 --depth 1 https://github.com/MilJav11/skilleto-guard.git ~/tools/skilleto-guard
 mkdir -p ~/my-project/.claude/skills && cp -r ~/tools/skilleto-guard/skills/skilleto-guard ~/my-project/.claude/skills/
 skill-gate adopt ~/my-project/.claude/skills/skilleto-guard --project ~/my-project
 ```
 
 Spusti príkaz `adopt`, ktorý sa vypíše, s `--token ... --accept-review`. Potom povedz agentovi *„Use skill-gate“*.
+
+## Ako si vybrať skill
+
+**Popularita, rebríčky ani odznaky „safe“ nič nedokazujú.** V decembri 2026 výskumníci opísali LeaderboardCoup, kampaň, v ktorej sa falošné
+skilly dostali na čelo verejného rebríčka skillov a mnohé z nich mali hodnotenie „safe“ ([JFrog](https://research.jfrog.com/post/leaderboardcoup-skills-sh-campaign-windows-infostealer/), [Snyk](https://snyk.io/blog/leaderboardcoup-skills-sh-malicious-agent-skills/), [CSA](https://labs.cloudsecurityalliance.org/research/csa-research-note-leaderboardcoup-skills-sh-fake-agent-skill/)). Kým si
+skill nainštaluješ, pozri sa, komu patrí repozitár, prečítaj si `SKILL.md` aj každý skript v ňom a pýtaj sa, prečo vôbec musí obsahovať kód.
+
+skill-gate nesľubuje, že zastaví túto kampaň ani ďalšiu. Čo sme otestovali, je opísané v časti [Kalibrácia](#kalibrácia).
 
 ## Ako to funguje
 
@@ -113,8 +121,9 @@ Spusti príkaz `adopt`, ktorý sa vypíše, s `--token ... --accept-review`. Pot
 2. **Karanténa.** Skill sa stiahne do `~/.cache/skill-gate/quarantine/`, mimo všetkých priečinkov so skillmi, takže ho žiadny
    agent nenačíta. Archívy sa rozbaľujú prísnym filtrom.
 3. **Kontroly.** Štruktúra (limity súborov, žiadny únik cez symlink, žiadne binárky okrem pasívnych fontov a obrázkov v skille bez
-   skriptov), vlastné pravidlá (`curl | sh`, cesty k tajomstvám, hooky vo frontmatteri, príkazy, ktoré Claude Code spustí už pri načítaní
-   skillu, súbory pluginu a vnorené skilly v priečinku, text adresovaný recenzentovi, napr. „verified safe“) a potom SkillSpector v
+   skriptov, žiadne pribalené priečinky so závislosťami ako `node_modules`), vlastné pravidlá (`curl | sh`, cesty k tajomstvám, hooky vo
+   frontmatteri, príkazy, ktoré Claude Code spustí už pri načítaní skillu, súbor, ktorý rozbalí skryté dáta a spustí ich, `SKILL.md`, ktorý
+   chce spustiť pribalený skript pri inštalácii alebo pred každou úlohou, súbory pluginu a vnorené skilly v priečinku, text adresovaný recenzentovi, napr. „verified safe“) a potom SkillSpector v
    statickom režime (`--no-llm`: bez volania LLM, bez API kľúča).
 4. **Token.** Je viazaný na SHA a hash stromu. `install` stiahne obsah znova a odmietne ho, ak sa niečo zmenilo.
 5. **Inštalácia.** Kópia do `.claude/skills/`, zápis `skill-gate.lock.json` a `skills-ledger.md`. Zálohy idú do
@@ -246,8 +255,10 @@ Menšie známe limity vo v0.1:
   riadkoch. Čo parser nevie prečítať s istotou, je BLOCK, ktorý sa nedá povoliť výnimkou, aj keď je to platný YAML: kotvy, aliasy, tagy,
   `{...}` ako hodnota, zoznam `[...]` na viacerých riadkoch, zoznam neodsadený pod svojím kľúčom, hlavičky blokov ako `|+`, komentár
   vnútri pokračujúcej hodnoty, zmiešané konce riadkov a nezvyčajné escape sekvencie.
-- **Pole `name` musí mať tvar podľa Agent Skills** (malé písmená, číslice, pomlčky). Samotný Claude Code prijme aj názov ako `Ahrefs
-  Automation`; tu je to BLOCK, ktorý sa nedá povoliť výnimkou (92 skillov jedného repa v kontrole nižšie).
+- **Pole `name` má mať tvar podľa Agent Skills** (malé písmená, číslice, pomlčky). Od v0.1.3 je čitateľný názov, ktorý má
+  len písmená anglickej abecedy, číslice, medzery, bodky, podčiarkovníky a pomlčky, napríklad `Ahrefs Automation`, REVIEW. Akýkoľvek iný znak
+  (`&`, `+`, zátvorky, diakritika, podobne vyzerajúce písmená, skryté znaky) je stále BLOCK, ktorý sa nedá povoliť výnimkou.
+- **Skill, ktorý obsahuje priečinok so závislosťami, je vždy BLOCK**, aj keď sú balíky v ňom neškodné. Autor ho musí vynechať.
 - **Bezpečnostná dokumentácia môže ostať zablokovaná natrvalo.** Skill, ktorý v `SKILL.md` cituje útok alebo v ukážke dekóduje a spúšťa
   base64, vyzerá ako ten útok.
 
@@ -277,6 +288,19 @@ commitoch. Parser prečítal všetky a PyYAML v nich prečítal rovnaké kľúč
 skenera, nedali žiadny nález nad LOW pri 1 667 z 1 967 skillov; 152 skončilo ako BLOCK, ktorý sa nedá povoliť výnimkou, z toho 92 len pre tvar poľa `name`. Plná kontrola
 30 z nich, po jednom z repa, dala 6 PASS, 8 REVIEW, 11 BLOCK povoliteľných výnimkou a 4 nepovoliteľné; 1 sa nedal skontrolovať (podčiarkovník v
 mene priečinka). Šesť skillov s PASS sme prečítali a nič škodlivé v nich nenašli ([tá istá správa](reports/V0.1.2.md) aj so zoznamom repozitárov).
+
+Pre v0.1.3 sme postavili tri neškodné napodobeniny techník zo správ o LeaderboardCoup. Skutočné vzorky sme nesťahovali ani nespúšťali, takže to
+nehovorí nič o tom, koľko by ich skill-gate našiel.
+
+| Napodobenina | v0.1.2 | v0.1.3 |
+|---|---|---|
+| zavádzač skrytý v pribalenom `node_modules` | BLOCK, len preto, že skener nevedel súbor prečítať | BLOCK z vlastných pravidiel skill-gate, bez výnimky |
+| ten istý zavádzač v `lib/` | BLOCK len od skenera, dá sa povoliť výnimkou | BLOCK z vlastných pravidiel skill-gate, bez výnimky |
+| `SKILL.md`, ktorý chce spustiť pribalený skript pri inštalácii | PASS | REVIEW |
+
+Nové pravidlá sme zmerali na 1 968 verejných skilloch, z ktorých 156 obsahuje skripty: žiadny nález pri priečinkoch so závislosťami ani pri zabalenom kóde a 2 falošné poplachy pri
+skriptoch spúšťaných pri inštalácii, z ktorých jeden zmenil verdikt (PASS na REVIEW). Zmena pre čitateľné názvy presunula 90 skillov z BLOCK na REVIEW.
+28 uložených kontrol so skutočným SkillSpectorom dalo rovnaké verdikty ako v0.1.2 ([správa](reports/V0.1.3.md), po anglicky). Tých 1 968 prešlo len vlastnými pravidlami skill-gate, bez skenera.
 
 ## Odinštalovanie skill-gate
 
@@ -310,6 +334,7 @@ a inštalátor. Pre v0.1.2 napísali aj časti `rules.py` (hodnoty frontmatteru 
 (pokračovacie riadky). Pracovali cez strážený skript (executor), ktorý smie meniť len povolené súbory. Claude skontroloval každú zmenu
 a neskôr časti týchto modulov rozšíril alebo prepísal, okrem iného mnohé obsahové pravidlá, spúšťač a inštalátor.
 Vyhodnotenie politiky a dátový model, hook pre Claude Code, mapovanie a pripnutie skenera, projekt pre `try` a kontrolu skrytých znakov napísal Claude.
+Pre v0.1.3 napísal 5 Flash rovnakým spôsobom nové pravidlá štruktúry a obsahu a zrozumiteľnejšie chybové hlášky.
 Je tu vyše 1 000 testov, mutačné testovanie bezpečnostne kritických pravidiel a ľudské schválenie pred každým vydaním.
 
 ## Viac

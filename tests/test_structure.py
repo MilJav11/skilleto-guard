@@ -59,17 +59,18 @@ class StructureTest(TempDirTest):
         self.assertNotIn("structure.name_mismatch", rules(report))
 
     def test_missing_or_invalid_name_blocks(self):
+        # v0.1.3 (owner decision): a readable ASCII name (upper case, space, `_`, `.`) is REVIEW now, see tests/test_v013_fixes.py.
         cases = {
             "missing": "---\ndescription: d\n---\n",
             "empty": "---\nname: \ndescription: d\n---\n",
-            "uppercase": skill_md("Demo"),
-            "space": skill_md("de mo"),
+            "non-ASCII letter": skill_md("d\u0435mo"),
+            "accent": skill_md("dem\u00f3"),
             "leading hyphen": skill_md("-demo"),
             "path": skill_md("../demo"),
             "slash": skill_md("a/demo"),
             "too long": skill_md("d" * 65),
-            "underscore": skill_md("de_mo"),
-            "dot": skill_md("de.mo"),
+            "leading underscore": skill_md("_demo"),
+            "leading dot": skill_md(".demo"),
         }
         for label, text in cases.items():
             with self.subTest(case=label):

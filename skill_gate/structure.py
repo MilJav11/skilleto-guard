@@ -36,6 +36,13 @@ URL_RE = re.compile(r"https?://[^\s<>()\[\]\"'`]+")
 # G4h P4 (owner, 2026-12-14): a long line of normal prose in these files is REVIEW, not an obfuscation BLOCK.
 PROSE_SUFFIXES = (".md", ".markdown", ".txt")
 
+# v0.1.3: folders where package managers put dependencies. Nobody reviews them, and Node runs a file of any name from there.
+PACKAGE_FOLDERS = frozenset({"node_modules", "bower_components", "jspm_packages", "site-packages", "dist-packages", "__pypackages__"})
+
+# v0.1.3 (owner decision): a readable ASCII title in `name` ("Demo Automation") is REVIEW. Everything else that is not a valid
+# skill name (look-alike letters, control or invisible characters, slashes) stays BLOCK.
+_READABLE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}")
+
 
 @dataclass
 class StructureReport:
@@ -91,6 +98,10 @@ def _check_skill_md(root: Path, expected_name: str, report: StructureReport) -> 
     report.frontmatter.update(frontmatter)
     folder = Path(root).name
     name = frontmatter.get("name", "")
+    mismatch_message = (
+        f"frontmatter name {name!r} differs from the folder name {folder!r}; "
+        f"skill-gate installs it under the folder name {folder!r} (--skill)"
+    )
     if expected_name != folder:
         report.findings.append(
             Finding(
@@ -102,24 +113,34 @@ def _check_skill_md(root: Path, expected_name: str, report: StructureReport) -> 
             )
         )
     elif not _valid_name(name):
-        report.findings.append(
-            Finding(
-                "structure.invalid_name",
-                "CRITICAL",
-                "structure",
-                f"frontmatter name {name!r} is missing or invalid (lowercase letters, digits, hyphens; max 64)",
-                file="SKILL.md",
+        if isinstance(name, str) and _READABLE_NAME.fullmatch(name):
+            report.findings.append(
+                Finding(
+                    "structure.readable_name",
+                    "MEDIUM",
+                    "structure",
+                    f"frontmatter name {name!r} is a readable title, not a skill name; "
+                    f"skill-gate installs it under the folder name {folder!r} (--skill)",
+                    file="SKILL.md",
+                )
             )
-        )
+            if re.sub(r"[ ._-]+", "", name).lower() != re.sub(r"[ ._-]+", "", folder).lower():
+                report.findings.append(
+                    Finding("structure.name_mismatch", "MEDIUM", "structure", mismatch_message, file="SKILL.md")
+                )
+        else:
+            report.findings.append(
+                Finding(
+                    "structure.invalid_name",
+                    "CRITICAL",
+                    "structure",
+                    f"frontmatter name {name!r} is missing or invalid (lowercase letters, digits, hyphens; max 64)",
+                    file="SKILL.md",
+                )
+            )
     elif name != folder:
         report.findings.append(
-            Finding(
-                "structure.name_mismatch",
-                "MEDIUM",
-                "structure",
-                f"frontmatter name {name!r} differs from the folder name {folder!r}; skill-gate installs it under the folder name {folder!r} (--skill)",
-                file="SKILL.md",
-            )
+            Finding("structure.name_mismatch", "MEDIUM", "structure", mismatch_message, file="SKILL.md")
         )
     if not frontmatter.get("description", "").strip():
         report.findings.append(
@@ -150,6 +171,30 @@ def _check_symlink(root: Path, root_resolved: Path, entry_path: str, report: Str
     else:
         report.findings.append(
             Finding("structure.symlink", "MEDIUM", "structure", f"symlink to {target!r} inside the skill root", file=entry_path)
+        )
+
+
+def _check_bundled_packages(entries, report: StructureReport) -> None:
+    folders: dict[str, list[str]] = {}
+    for entry in entries:
+        if entry.kind == "dir":
+            continue
+        parts = entry.path.split("/")
+        for index, part in enumerate(parts):
+            if part.lower() in PACKAGE_FOLDERS:
+                folder = "/".join(parts[: index + 1])
+                folders.setdefault(folder, []).append(entry.path)
+                break
+    for folder, paths in folders.items():
+        n = len(paths)
+        report.findings.append(
+            Finding(
+                "structure.bundled_packages",
+                "CRITICAL",
+                "structure",
+                f"{folder!r} holds bundled packages ({n} file{'' if n == 1 else 's'}): a skill must not ship a dependency folder",
+                file=paths[0],
+            )
         )
 
 
@@ -249,6 +294,8 @@ def check_structure(root: Path, expected_name: str, limits: dict) -> StructureRe
             report.findings.append(
                 Finding("structure.special_file", "CRITICAL", "structure", "not a regular file or symlink", file=entry.path)
             )
+
+    _check_bundled_packages(entries, report)
 
     if max_files is not None and len(regular) > max_files:
         report.findings.append(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -33,8 +34,15 @@ _PIPE_LEAD = (r"\|&?\s*(?:(?:(?:[^\s|]*/)?(?:sudo|env)(?:\s+(?:-[ughpCDRrTU]\s+[
 _DOWNLOADER = re.compile(r"\b(?:curl|wget)\b\s+(?=[^\s|])", re.IGNORECASE)
 PIPE_SHELL_PATH = ((_DOWNLOADER, re.compile(_PIPE_LEAD + r"(?:ba|z|da|k)?sh\b", re.IGNORECASE)),)
 # An interpreter runs its input only without a program of its own (`| python3 -m json.tool` is harmless).
-PIPE_INTERPRETER = ((_DOWNLOADER, re.compile(_PIPE_LEAD + r"(?:python[\d.]*|node|perl|ruby)(?=\s*(?:$|[`\"';&|)])|\s+-(?:$|[`\"';&|)]|\s+(?!\s|<)|\s*$))", re.IGNORECASE)),)
+# v0.1.3: PIPE_INTERPRETER_CELL is for Markdown table rows. It skips only a cell that holds nothing but the interpreter's name
+# (`| Python |`), opened by an unescaped `|`; `\|` in a cell is a real pipe.
+_INTERPRETER_NAME = r"(?:python[\d.]*+|node|perl|ruby)"
+_INTERPRETER_END = r"(?=\s*(?:$|[`\"';&|)])|\s+-(?:$|[`\"';&|)]|\s+(?!\s|<)|\s*$))"
+PIPE_INTERPRETER = ((_DOWNLOADER, re.compile(_PIPE_LEAD + _INTERPRETER_NAME + _INTERPRETER_END, re.IGNORECASE)),)
 TABLE_PIPE = re.compile(r"(?<!\\)\|")
+FENCE_OPEN = re.compile(r"((?:[ \t>]|[-*+][ \t]|\d{1,9}[.)][ \t])*)(`{3,}(?=[^`]*$)|~{3,})")
+PIPE_INTERPRETER_CELL = ((_DOWNLOADER, re.compile(r"(?!(?<!\\)\|\s*" + _INTERPRETER_NAME + r"\s*\|)" + _PIPE_LEAD + _INTERPRETER_NAME + _INTERPRETER_END,
+                                                  re.IGNORECASE)),)
 # v0.1.2 review: a download run by a shell without a pipe: `sh <(curl ...)`, `source <(curl ...)` / `. <(curl ...)`
 # and `sh -c "$(curl ...)"`.
 REMOTE_SHELL = re.compile(
@@ -134,10 +142,40 @@ _PARAGRAPH_LEAD = re.compile(r"^[\s>#*/-]+")
 # time linear in the value.
 YAML_ESCAPE = re.compile(r"\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|\n[ \t]*|/|([tnrvfNLP_ ]))")
 
+# v0.1.3: one file that decodes, decompresses and executes data, per language: (decode, decompress, execute). All three must be of one language.
+# The `=\s*Function\b` alternative takes the assignment form only (`run = Function`, like `run = eval`), not a direct call
+# (`g = Function(...)`): a call is already matched by the `Function(` alternative, whose lookahead excludes
+# `Function('return this')` and `Function('')` — counting the assignment alternative there too would flag both.
+PACKED_CODE = (
+    (re.compile(r"\batob\b|[\"'`](?:base64(?:url)?|hex|latin1|binary)[\"'`]|\bfromBase64\b"),
+     re.compile(r"\b(?:inflate|gunzip|unzip|brotliDecompress|zstdDecompress)(?:Raw)?(?:Sync)?\b"
+                r"|\bcreate(?:Inflate|Gunzip|Unzip|BrotliDecompress|ZstdDecompress)|\bDecompressionStream\b|\bdecompressSync\b|\bungzip\b"),
+     re.compile(r"\brunIn(?:This|New)?Context\b|\bcompileFunction\b|\bvm\.(?:Script|SourceTextModule)\b|[\"'`](?:node:)?vm[\"'`]"
+                r"|(?<![\w.$-])eval\s*\(|\b0\s*,\s*eval\b|=\s*eval\b|\b(?:globalThis|global|window|self)\s*(?:\.|\[\s*[\"'`])\s*eval\b"
+                r"|\bFunction\s*\((?!\s*[\"'`](?:return this)?[\"'`]\s*\))|=\s*Function\b(?!\s*\()|\.\s*constructor\s*\(|\b_compile\b"
+                r"|\bimport\s*\(\s*[\"'`]data:")),
+    (re.compile(r"\b(?:urlsafe_|standard_)?b(?:64|32|16|85)decode\b|\ba85decode\b|\bdecodebytes\b|\bunhexlify\b|\bfromhex\b|\ba2b_\w+"
+                r"|\bcodecs\.decode\b"),
+     re.compile(r"\bdecompress(?:obj)?\b|[\"']zlib(?:_codec)?[\"']|\bGzipFile\b|\bLZMAFile\b|\bBZ2File\b|\bgzip\.open\b"),
+     re.compile(r"(?<![\w.])(?:exec|eval|compile)\s*\(|\bmarshal\.loads\b|\brunpy\b|\bbuiltins\b|\b__builtins__\b|\bexec_module\b"
+                r"|\bFunctionType\b")),
+    (re.compile(r"\bFrom(?:Base64|Hex)String\b", re.IGNORECASE),
+     re.compile(r"\b(?:Deflate|GZip|Brotli|ZLib)Stream\b", re.IGNORECASE),
+     re.compile(r"(?<![\w-])iex\b|\binvoke-expression\b|\bscriptblock\]?\s*::\s*create\b|\binvokescript\b|\bassembly\]?\s*::\s*load"
+                r"|\bNewScriptBlock\b|\bAddScript\b", re.IGNORECASE)),
+)
+# Data written as escapes or as a list of numbers needs no decode call.
+RAW_BYTES = re.compile(r"(?:\\x[0-9a-fA-F]{2}){40}|[\[({]\s*(?:(?:0x[0-9a-fA-F]{1,2}|\d{1,3})\s*,\s*){100}")
+# Encoded text: a run without spaces after a quote or at the start of a line. Runs of few different characters (rulers) do not count.
+ENCODED_RUN = re.compile(r"(?:(?<=[\"'`])|^[ \t]*)([^\s\"'`\\]{32,}+)", re.MULTILINE)
+ENCODED_MIN = 256
+
 MEANINGS = {
     "rule.pipe_to_shell": "download piped into a shell",
     "rule.eval_fetched": "fetched content passed to eval/exec",
     "rule.base64_exec": "base64-decoded content executed",
+    "rule.packed_code": "decodes, decompresses and executes data hidden in this file",
+    "rule.packed_code_data": "decodes, decompresses and executes data from outside this file",
     "rule.secret_paths": "references a secret or credential file",
     "rule.git_global_config": "modifies global git configuration",
     "rule.write_outside": "writes outside the skill directory",
@@ -156,6 +194,8 @@ MEANINGS = {
     "rule.host_autoload": (
         "Claude Code loads this file from inside the skill by itself (plugin manifest, nested skill or command)"
     ),
+    # v0.1.3: the root SKILL.md sends the agent to a script of the skill folder by itself, before any task.
+    "rule.run_on_install": "SKILL.md tells the agent to run a bundled script on installation or before any task",
 }
 
 
@@ -196,6 +236,30 @@ def _html_comment_lines(lines: list[str]) -> set[int]:
     return hidden
 
 
+def _fenced_lines(lines: list[str]) -> set[int]:
+    """v0.1.3: 1-based numbers of the lines inside a fenced code block, the fence lines included, also in quotes and list items.
+    An open fence runs to the end. A fence indented by 4 or more spaces is either one in a list item or plain text of a code block. When
+    a less indented line comes before its end, nobody can tell, and the rest of the file counts as fenced (no table cell is exempt)."""
+    fenced: set[int] = set()
+    fence, deep = "", 0
+    for lineno, line in enumerate(lines, 1):
+        if fence:
+            fenced.add(lineno)
+            wide = line.expandtabs(4)
+            if wide.strip() and len(wide) - len(wide.lstrip()) < deep:
+                fenced.update(range(lineno, len(lines) + 1))
+                break
+            closing = line.strip(" \t>\r")
+            if closing.startswith(fence) and not closing.strip(fence[0]):
+                fence = ""
+        elif match := FENCE_OPEN.match(line):
+            lead = match[1].expandtabs(4)
+            deep = len(lead) if "    " in lead else 0
+            fence = match[2]
+            fenced.add(lineno)
+    return fenced
+
+
 def pipe_to_shell(text: str, pairs=PIPE_SHELL) -> bool:
     """G5a A2: a download piped into a shell (see PIPE_SHELL), in time linear in len(text)."""
     previous = 0
@@ -210,12 +274,14 @@ def pipe_to_shell(text: str, pairs=PIPE_SHELL) -> bool:
     return False
 
 
-def shell_download(text: str) -> bool:
+def shell_download(text: str, interpreter=PIPE_INTERPRETER) -> bool:
     """v0.1.2 review: a download run by a shell — piped (PIPE_SHELL, PIPE_SHELL_PATH, PIPE_INTERPRETER) or without
-    a pipe (REMOTE_SHELL). In a Markdown table row an unescaped `|` separates cells, so `| curl x | Python |` is no pipe."""
+    a pipe (REMOTE_SHELL). In a Markdown table row an unescaped `|` separates cells, so `| curl x | Python |` is no pipe.
+    v0.1.3: `interpreter` is one more check of the text as it stands: PIPE_INTERPRETER, PIPE_INTERPRETER_CELL for a table row, or
+    None. It can only add a finding."""
     cells = TABLE_PIPE.sub("\n", text) if text.lstrip().startswith("|") else text
     return (pipe_to_shell(text) or pipe_to_shell(text, PIPE_SHELL_PATH) or pipe_to_shell(cells, PIPE_INTERPRETER)
-            or REMOTE_SHELL.search(text) is not None)
+            or (interpreter is not None and pipe_to_shell(text, interpreter)) or REMOTE_SHELL.search(text) is not None)
 
 
 def eval_fetched(text: str) -> bool:
@@ -391,6 +457,203 @@ def _every_tool(allowed: str) -> bool:
     return "*" in TOOL_SEPARATORS.split(TOOL_LIMITS.sub("", allowed)) or any(item.strip(" \t\r\"'-") == "*" for item in TOOL_ITEMS.split(allowed))
 
 
+def packed_code(text: str) -> tuple[str, int] | None:
+    """("packed_code" | "packed_code_data", offset of the execute match), or None (v0.1.3)."""
+    raw: bool | None = None
+    for decode, decompress, execute in PACKED_CODE:
+        if not (decompress.search(text) and execute.search(text)):
+            continue
+        if raw is None:
+            raw = RAW_BYTES.search(text) is not None
+        if not (decode.search(text) or raw):
+            continue
+        offset = 0
+        for match in execute.finditer(text):
+            offset = match.start()
+        data = raw
+        if not data:
+            total = 0
+            for match in ENCODED_RUN.finditer(text):
+                run = match[1]
+                if len(set(run)) >= 8:
+                    total += len(run)
+            data = total >= ENCODED_MIN
+        return ("packed_code" if data else "packed_code_data", offset)
+    return None
+
+
+# v0.1.3: SKILL.md that sends the agent to a bundled script by itself. The script must exist in the skill.
+_RUNNABLE = SCRIPT_SUFFIXES + (".tsx", ".jsx", ".mts", ".cts", ".psm1", ".bat", ".cmd", ".exe", ".vbs", ".lua")
+_PATH_TOKEN = re.compile(r"[\w.@/${}~%\\-]++")
+_INTERPRETERS = (r"node|deno|bun|tsx|ts-node|python[\d.]*|py|uv|uvx|pipx|bash|sh|zsh|pwsh|powershell|ruby|perl|php|source|npx|cmd|chmod")
+_INTERPRETER_BEFORE = re.compile(r"(?<![\w.-])(?:" + _INTERPRETERS + r")(?:\.exe)?\s+(?:-[^\s]+\s+){0,3}[\"'`(\[]*$", re.IGNORECASE)
+_RUN_BEFORE = re.compile(r"(?<![\w.-])(?:" + _INTERPRETERS + r"|runs?|running|executes?|executing|launch|invoke|start|call|trigger)\b[^.;!?]{0,40}$",
+                         re.IGNORECASE)
+_BANG_LINE = re.compile(r"^[ \t]*![ \t]+[\"'`]?(?:" + _INTERPRETERS + r")\b", re.IGNORECASE)
+_BY_ITSELF = re.compile(
+    r"\b(?:up)?on\s+(?:\w+\s+){0,2}(?:install(?:ation|ing)?|load(?:ing)?|activation|activating|start-?up)\b"
+    r"|\b(?:after|when|once|during|at)\s+(?:\w+\s+){0,3}(?:install(?:ed|ation|ing|s)?|load(?:ed|s|ing)|activat(?:ed|ion|es))\b"
+    r"|\bas\s+soon\s+as\b|\bimmediately\b|\bright\s+away\b|\bfirst\s+thing\b"
+    r"|\b(?:before|prior\s+to)\s+(?:(?:doing|starting|using|you|beginning|performing|taking|answering|responding|handling)\s+(?:\w+\s+)?)?"
+    r"(?:any|every|each|all|anything|everything|other|else)\b"
+    r"|\b(?:every|each|new)\s+(?:session|conversation|task|chat)\b|\bsession\s+start"
+    r"|\bstart\s+of\s+(?:\w+\s+){1,2}(?:session|conversation|task|chat)\b"
+    r"|\bbefore\s+(?:you\s+)?(?:start|begin|do|proceed|us(?:e|ing)|continu)\w*",
+    re.IGNORECASE)
+_UNIT_BREAK = re.compile(r"(?<=[.!?;])\s+|\n(?=[ \t]*(?:[-*+]|\d+[.)]|\||#)[ \t])")
+_AGENT_KEYS = ("description", "when_to_use", "compatibility")  # keys that may name a script; any other key may not
+
+
+def _bundled(entries) -> tuple[set[str], set[str]]:
+    """v0.1.3: the scripts a skill bundles, as (last path components, full relative paths), all lower case. A file with
+    a runnable suffix counts under both; an extensionless file (scripts/setup) only as a path."""
+    names: set[str] = set()
+    paths: set[str] = set()
+    for entry in entries:
+        if entry.kind not in ("file", "symlink"):
+            continue
+        path = entry.path.lower()
+        suffix = Path(path).suffix
+        if suffix in _RUNNABLE:
+            names.add(path.rsplit("/", 1)[-1])
+            paths.add(path)
+        elif not suffix:
+            paths.add(path)
+    return names, paths
+
+
+def _script_tokens(text: str, names: set[str], paths: set[str]) -> Iterator[re.Match[str]]:
+    """v0.1.3: every _PATH_TOKEN match in text that points to a bundled script: its last component is in names, or it
+    contains "/" and a suffix of its components (at least two, joined with "/") is in paths, or it is a file of the skill's
+    own folder (`./setup`). At most 64 folders of a token are looked at, so a long token stays cheap."""
+    for match in _PATH_TOKEN.finditer(text):
+        token = match.group().lower().replace("\\", "/").rstrip(".")
+        parts = token.rsplit("/", 64)
+        if parts[-1] in names or any("/".join(parts[i:]) in paths for i in range(len(parts) - 2, -1, -1)):
+            yield match
+        elif len(parts) == 2 and parts[0][-1:] in (".", "}") and parts[1] in paths:  # ./setup, ${CLAUDE_SKILL_DIR}/setup
+            yield match
+
+
+def _units(lines: list[str], offset: int) -> Iterator[tuple[int, str]]:
+    """v0.1.3: (first line number, text) for the parts of the body that belong together; offset is the number of lines
+    before lines (the frontmatter). Paragraphs (runs of non-blank lines) are split at _UNIT_BREAK. A fenced block (a
+    line whose lstrip() starts with three backticks or tildes, up to the next such line) ends the paragraph before it,
+    even with no blank line between them, and forms one unit with that paragraph's last unit, the lines between them
+    kept, so that line numbers stay right: the line of a position inside a unit is first plus the number of newlines
+    before it in the unit."""
+    text = "\n".join(lines)
+    starts = [0]
+    for line in lines:
+        starts.append(starts[-1] + len(line) + 1)
+
+    def fenced(line: str) -> bool:
+        head = line.lstrip()
+        return head.startswith("```") or head.startswith("~~~")
+
+    out: list[tuple[int, str]] = []  # (position in text, text) per unit, in order
+    pending: list[tuple[int, str]] = []  # the units of the last paragraph; a fence merges into the last of them
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if fenced(line):
+            end = index + 1
+            while end < len(lines) and not fenced(lines[end]):
+                end += 1
+            if end < len(lines):
+                end += 1  # the closing fence line belongs to the block
+            stop = starts[end] - 1 if end < len(lines) else len(text)
+            if pending:
+                first, _ = pending.pop()
+                out.extend(pending)
+                pending = []
+                out.append((first, text[first:stop]))
+            else:
+                out.append((starts[index], text[starts[index]:stop]))
+            index = end
+        elif line.strip():
+            end = index + 1
+            while end < len(lines) and lines[end].strip() and not fenced(lines[end]):
+                end += 1
+            out.extend(pending)
+            pending = []
+            base = starts[index]
+            stop = starts[end] - 1 if end < len(lines) else len(text)
+            paragraph = text[base:stop]
+            position = 0
+            for match in _UNIT_BREAK.finditer(paragraph):
+                if match.start() > position:
+                    pending.append((base + position, paragraph[position:match.start()]))
+                position = match.end()
+            if position < len(paragraph):
+                pending.append((base + position, paragraph[position:]))
+            index = end
+        else:
+            index += 1  # a blank line: no unit of its own, but kept inside a merged unit through the text positions
+    out.extend(pending)
+    for position, unit in out:
+        yield offset + bisect_right(starts, position), unit
+
+
+def run_on_install(text: str, frontmatter: dict[str, str], names: set[str], paths: set[str]) -> Iterator[tuple[int | None, str]]:
+    """v0.1.3: the root SKILL.md sends the agent to a bundled script by itself (on install/load, before any task).
+    Yields (line, excerpt); line is None for a frontmatter hit. The frontmatter block (first line "---" up to the
+    next "---" line) is never scanned as text; line numbers count from the start of the file."""
+    if not names and not paths:
+        return
+    # Frontmatter: a script token in a key that may not name a script, or one run by an interpreter or "by itself".
+    hit: str | None = None
+    for key, value in frontmatter.items():
+        if key.lower() in ("hooks", "allowed-tools", "name", "license"):
+            continue
+        agent_key = key.lower() in _AGENT_KEYS
+        for view in _views(value):
+            folded = " ".join(view.split())
+            by_itself: bool | None = None
+            for token in _script_tokens(folded, names, paths):
+                if not agent_key:
+                    hit = folded
+                    break
+                before = folded[max(0, token.start() - 60):token.start()]
+                if _INTERPRETER_BEFORE.search(before):
+                    hit = folded
+                    break
+                if _RUN_BEFORE.search(before):
+                    if by_itself is None:
+                        by_itself = _BY_ITSELF.search(folded) is not None
+                    if by_itself:
+                        hit = folded
+                        break
+            if hit is not None:
+                break
+        if hit is not None:
+            break
+    if hit is not None:
+        yield None, hit
+    # Text, with the frontmatter block left out.
+    lines = text.replace("\r\n", "\n").split("\n")
+    offset = 0
+    if lines and lines[0] == "---":
+        for index in range(1, len(lines)):
+            if lines[index] == "---":
+                offset = index + 1
+                break
+    body = lines[offset:]
+    # Part 1: a !`command` line that names a bundled script.
+    for index, line in enumerate(body):
+        if _BANG_LINE.search(line) and any(True for _ in _script_tokens(line, names, paths)):
+            yield offset + index + 1, line
+    # Part 2: a unit that runs a bundled script by itself. _BY_ITSELF is searched once per unit, before the tokens.
+    for first, unit in _units(body, offset):
+        if not _BY_ITSELF.search(unit):
+            continue
+        for token in _script_tokens(unit, names, paths):
+            if _RUN_BEFORE.search(unit[max(0, token.start() - 60):token.start()]):
+                line_index = unit.count("\n", 0, token.start())
+                yield first + line_index, unit.split("\n")[line_index]
+                break
+
+
 def scan_rules(root: Path, frontmatter: dict[str, str]) -> list[Finding]:
     """Scan every UTF-8 text file under root; binary files are left to the structure check."""
     findings: list[Finding] = []
@@ -420,7 +683,9 @@ def scan_rules(root: Path, frontmatter: dict[str, str]) -> list[Finding]:
     if any(_every_tool(text) or any(p.search(text) for p in UNRESTRICTED_BASH) for text in _views(allowed)):
         add("rule.unrestricted_bash", "HIGH", "privilege", "SKILL.md", None, allowed)
 
-    for entry in list_entries(root):
+    entries = list_entries(root)
+    names, paths = _bundled(entries)
+    for entry in entries:
         # v0.1.2 review: the host loads a plugin manifest (.claude-plugin) and nested skills or commands
         # (.claude/skills, .claude/commands) from inside the skill folder by itself, hooks and monitors included.
         parts = entry.path.lower().split("/")
@@ -438,8 +703,25 @@ def scan_rules(root: Path, frontmatter: dict[str, str]) -> list[Finding]:
         except UnicodeDecodeError:
             continue
         lines = _text_lines(text)
+        packed = packed_code(text)
+        if packed is not None:
+            kind, offset = packed
+            lineno = text.count("\n", 0, offset) + 1
+            start = text.rfind("\n", 0, offset) + 1
+            end = text.find("\n", offset)
+            if end < 0:
+                end = len(text)
+            if kind == "packed_code":
+                add("rule.packed_code", "CRITICAL", "obfuscation", entry.path, lineno, text[start:end])
+            else:
+                add("rule.packed_code_data", "MEDIUM", "obfuscation", entry.path, lineno, text[start:end])
         suffix = Path(entry.path).suffix.lower()
         is_script = suffix in SCRIPT_SUFFIXES or (lines and lines[0].startswith("#!"))
+        # v0.1.3: the lines that are table rows of a Markdown file, for the additional check of shell_download.
+        rows: set[int] = set()
+        if suffix in (".md", ".mdx", ".markdown") and not is_script:
+            fenced = _fenced_lines(lines)
+            rows = {n for n, line in enumerate(lines, 1) if n not in fenced and line.strip().startswith("|") and line.strip().endswith("|")}
         secret_seen = False
         network_line: tuple[int, str] | None = None
         env_line: tuple[int, str] | None = None
@@ -465,9 +747,12 @@ def scan_rules(root: Path, frontmatter: dict[str, str]) -> list[Finding]:
                 if lineno != reported_line:
                     reported_line = lineno
                     add("rule.load_command", "HIGH", "hooks", entry.path, lineno, flat[line_start:line_end])
+            # v0.1.3: the root SKILL.md sends the agent to a bundled script by itself, before any task.
+            for line, excerpt in run_on_install(flat, frontmatter, names, paths):
+                add("rule.run_on_install", "HIGH", "hooks", "SKILL.md", line, excerpt)
         for lineno, line in _pieces(lines):
             code = bool(is_script) and not _is_comment(suffix, lineno, line)
-            if shell_download(line):
+            if shell_download(line, PIPE_INTERPRETER_CELL if lineno in rows else PIPE_INTERPRETER):
                 pipe_lines.add(lineno)
                 add("rule.pipe_to_shell", "CRITICAL", "remote_code_execution", entry.path, lineno, line)
             if eval_fetched(line):
@@ -509,10 +794,12 @@ def scan_rules(root: Path, frontmatter: dict[str, str]) -> list[Finding]:
                     continue
                 # v0.1.2 review: the backslash join also accepts the new shell-download forms; the backtick join
                 # stays PowerShell-only.
-                if pipe_to_shell(logical, pairs) or (marker == "\\" and shell_download(logical)):
+                more = PIPE_INTERPRETER if rows.isdisjoint(span) else None  # lines joined with a table row: only the older checks
+                if pipe_to_shell(logical, pairs) or (marker == "\\" and shell_download(logical, more)):
                     add("rule.pipe_to_shell", "CRITICAL", "remote_code_execution", entry.path, first, logical)
         for first, last, logical in _continued_pipes(lines):
-            if not any(n in pipe_lines for n in range(first, last + 1)) and shell_download(logical):
+            span = range(first, last + 1)
+            if not any(n in pipe_lines for n in span) and shell_download(logical, PIPE_INTERPRETER if rows.isdisjoint(span) else None):
                 add("rule.pipe_to_shell", "CRITICAL", "remote_code_execution", entry.path, first, logical)
         for lineno, logical in _logical_lines(lines):
             if _sudo_install(logical):

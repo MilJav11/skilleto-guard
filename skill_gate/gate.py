@@ -9,6 +9,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -145,10 +146,26 @@ def _contained_dir(path: Path, base: Path) -> Path:
     return path
 
 
+def _make_folders_writable(path: Path) -> None:
+    """v0.1.3: a read-only folder inside the tree must not stop shutil.rmtree. Only real folders get the owner
+    write bit; symlinks (and what they point to) and files are never chmodded."""
+    def chmod(folder) -> None:
+        mode = stat.S_IMODE(os.lstat(folder).st_mode)
+        if mode | stat.S_IRWXU != mode:
+            os.chmod(folder, mode | stat.S_IRWXU)
+    chmod(path)
+    for root, dirnames, _ in os.walk(path, topdown=True, followlinks=False):
+        for name in dirnames:
+            folder = os.path.join(root, name)
+            if not os.path.islink(folder):
+                chmod(folder)
+
+
 def _clear(path: Path) -> None:
     if path.is_symlink() or path.is_file():
         path.unlink()
     elif path.exists():
+        _make_folders_writable(path)
         shutil.rmtree(path)
 
 
@@ -217,15 +234,20 @@ def _read_frontmatter_name(folder: Path) -> str | None:
     return None
 
 
+def _same_name_key(name: str) -> str:
+    """v0.1.3: "Front End", "front_end" and "front-end" are one name for the collision check."""
+    return re.sub(r"[ ._-]+", "-", name).strip("-").lower()
+
+
 def _name_collision(rt: Runtime, scope: str, name: str, skill_name: str | None, target: Path, project_path: Path) -> str | None:
     """Refuse when the new skill's names clash with another skill's names in either scope (G4e E3).
 
     "Other skills" are the lock entries and every folder in the skill roots of both scopes, except the
-    target itself. Comparison is case-insensitive.
+    target itself. Comparison ignores case and treats spaces, dots, underscores and dashes as one separator.
     """
-    new_names = {name.lower()}
+    new_names = {_same_name_key(name)}
     if isinstance(skill_name, str) and skill_name:
-        new_names.add(skill_name.lower())
+        new_names.add(_same_name_key(skill_name))
     fm_part = f" (frontmatter name {skill_name!r})" if isinstance(skill_name, str) and skill_name else ""
 
     def message(other_label: str, other_path: object) -> str:
@@ -240,12 +262,12 @@ def _name_collision(rt: Runtime, scope: str, name: str, skill_name: str | None, 
             if isinstance(path, str) and path == target_str:
                 continue
             entry_skill_name = entry.get("skill_name")
-            names = {key.lower()}
+            names = {_same_name_key(key)}
             label = repr(key)
             if isinstance(path, str):
-                names.add(Path(path).name.lower())
+                names.add(_same_name_key(Path(path).name))
             if isinstance(entry_skill_name, str) and entry_skill_name:
-                names.add(entry_skill_name.lower())
+                names.add(_same_name_key(entry_skill_name))
                 label += f" (frontmatter {entry_skill_name!r})"
             if names & new_names:
                 return message(label, path)
@@ -256,10 +278,10 @@ def _name_collision(rt: Runtime, scope: str, name: str, skill_name: str | None, 
                 if str(child) == target_str:
                     continue
                 fm_name = _read_frontmatter_name(child)
-                names = {child.name.lower()}
+                names = {_same_name_key(child.name)}
                 label = repr(child.name)
                 if fm_name is not None:
-                    names.add(fm_name.lower())
+                    names.add(_same_name_key(fm_name))
                     label += f" (frontmatter {fm_name!r})"
                 if names & new_names:
                     return message(label, child)
