@@ -12,8 +12,8 @@ Code hooky a pravidlá oprávnení zablokujú obvyklé iné cesty. Úsudok je v 
 > jeho súhlasom, pod licenciou MIT. Myšlienka pochádza od neho a oba projekty sa dopĺňajú: Skilleto rozhoduje, či skill vôbec
 > treba (*„potrebujem ďalší skill?“*), a skill-gate vynucuje, ako sa skill dostane dovnútra. Prečítaj si [víziu projektu
 > Skilleto](https://github.com/sgtkingo/Skilleto/blob/main/docs/PROJECT.md). Skilleto sa od vzniku forku posunulo ďalej (v0.7.0:
-> história inštalácií, uninstall, audity zo skills.sh) a autor upstreamu navrhol spoluprácu, o ktorej sa rokuje (pozri
-> [Limity](#limity)).
+> história inštalácií, uninstall, audity zo skills.sh). Voliteľná integrácia je navrhnutá v
+> https://github.com/sgtkingo/Skilleto/issues/2 (pozri [Limity](#limity)).
 
 Stav: **v0.1, skorá verzia.** Prv než sa na to spoľahneš, prečítaj [Limity](#limity). Anglická verzia: [README.md](README.md).
 
@@ -324,6 +324,12 @@ súborov zakáže).
 Nesprávny verdikt je najcennejšia správa: skill, ktorý dostal BLOCK a tebe sa zdá v poriadku, alebo taký, ktorý prešiel a nemal.
 [Otvor issue](https://github.com/MilJav11/skilleto-guard/issues) so zdrojom v tvare `owner/repo@<plný sha>`, menom skillu a
 výstupom `skill-gate check`. Nevkladaj tajomstvá.
+
+## Údržba
+
+Projekt udržiava jeden človek. Kontroluje ho približne raz mesačne a po verejnej útočnej kampani, ktorá sa týka skillov. Je to
+plán, nie sľúbený čas odozvy. Porušenú záruku nahlás súkromne podľa [SECURITY.md](SECURITY.md) (po anglicky). Mesačný kontrolný
+zoznam je v [docs/MAINTENANCE.md](docs/MAINTENANCE.md) (po anglicky).
 
 ## Ako vznikol
 

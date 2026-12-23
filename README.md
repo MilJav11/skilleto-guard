@@ -13,8 +13,8 @@ code and tests.
 > permission, under the MIT licence. The idea comes from him, and the two projects fit together: Skilleto decides whether a skill
 > is needed at all (*"do I need another skill?"*), and skill-gate enforces how a skill gets in. Read the [Skilleto project
 > vision](https://github.com/sgtkingo/Skilleto/blob/main/docs/PROJECT.md). Skilleto has moved on since the fork (v0.7.0: install
-> history, uninstall, skills.sh audits), and the upstream author has proposed a collaboration, which is under discussion (see
-> [Limits](#limits)).
+> history, uninstall, skills.sh audits). An optional integration is proposed in
+> https://github.com/sgtkingo/Skilleto/issues/2 (see [Limits](#limits)).
 
 Status: **v0.1, early.** Read [Limits](#limits) before you rely on it. Slovak version: [README.sk.md](README.sk.md).
 
@@ -324,6 +324,12 @@ its edits to these files).
 A wrong verdict is the most useful report: a skill that got BLOCK and looks fine to you, or one that passed and should not have.
 [Open an issue](https://github.com/MilJav11/skilleto-guard/issues) with the source as `owner/repo@<full sha>`, the skill name and
 the output of `skill-gate check`. Do not paste secrets.
+
+## Maintenance
+
+This is a one-person project. It is checked about once a month, and after a public attack campaign that affects skills. That is a
+plan, not a promised response time. Report a broken guarantee privately, as described in [SECURITY.md](SECURITY.md). The monthly
+checklist is in [docs/MAINTENANCE.md](docs/MAINTENANCE.md).
 
 ## How it was built
 

@@ -77,7 +77,7 @@ skilleto-guard/
 
 1. **Source policy.** Only GitHub sources. Always resolve to a full commit SHA; refuse an unresolved branch or tag.
 2. **Structure.** (v0.1.2: also BLOCK for a NUL byte anywhere in a text file, for a line ending in the frontmatter that readers see
-   differently, and for a link that leaves the folder and comes back.) SKILL.md exists, frontmatter parses, `name` is a valid skill name (missing or invalid: BLOCK); a valid `name`
+   differently, and for a link that leaves the folder and comes back.) SKILL.md exists, frontmatter parses, `name` is a valid skill name (missing or invalid: BLOCK; v0.1.3: a readable ASCII title is REVIEW, see step 3); a valid `name`
    that differs from the folder is REVIEW (`structure.name_mismatch` MEDIUM, owner decision G4d R6): skill-gate always installs
    into the folder named by `--skill`. File count and size limits. No symlinks pointing outside the tree. No archives.
    No binaries, except passive fonts and raster images (extension and magic bytes match, no exec bit, no script anywhere in the
@@ -111,6 +111,9 @@ skilleto-guard/
    - code after `$(`, `*/`, `#>` or a line separator is not part of a comment.
    - These text rules are best effort: they know phrases and forms, and rewording gets past them. A new wording is backlog, not a release blocker
      (owner, 2026-12-22). Known and open: some less common download forms.
+   - v0.1.3: `structure.bundled_packages` and `rule.packed_code` are CRITICAL, never overridable. `rule.packed_code_data` is MEDIUM.
+     `rule.run_on_install` is HIGH in `hooks` (REVIEW). A readable ASCII `name` is `structure.readable_name` MEDIUM; any other invalid
+     name stays CRITICAL.
 4. **SkillSpector static** (NVIDIA, Apache-2.0): `skillspector scan <dir> --no-llm --format json --output <file>`. Parse the JSON. Exit codes 0 and 1 are results; the verdict comes from the parsed report, not from the code, because the scanner exits 0 for risk scores up to 50 by default. Any other exit code is `scanner.error`. Static mode needs no API key.
    A partial scan (`analysis_completeness.is_complete` false) is `scanner.error` (BLOCK; the scanner's issues are shown capped
    at LOW), except when every ledger entry is a non-fatal partial with reason `static_parse_limit`, `reference_missing` or
@@ -167,7 +170,7 @@ Three verdicts. Fail closed: a scanner error is BLOCK, not PASS.
   every run judges files in a new folder of its own, which no other run empties, and moves them to the quarantine path at the end. The scanner gets a new report folder for every run. A program that runs as
   the same user can still interfere; the lock protects against parallel runs, not against malware. `list`, `audit` and the hook take no lock.
 - A failed write of the lock file rolls the installation back: no skill without its lock entry.
-- Name collisions (G4e E3): `install` and `adopt` refuse a skill whose folder name or frontmatter name equals (ignoring case) the folder or frontmatter name of another skill in either scope: lock entries and every folder in `.claude/skills` and `.agents/skills` (tracked, untracked, host-managed; SKILL.md read as data). Replacing the same target folder is not a collision.
+- Name collisions (G4e E3): `install` and `adopt` refuse a skill whose folder name or frontmatter name equals (ignoring case; v0.1.3: a run of spaces, dots, underscores and hyphens is one separator, ignored at both ends) the folder or frontmatter name of another skill in either scope: lock entries and every folder in `.claude/skills` and `.agents/skills` (tracked, untracked, host-managed; SKILL.md read as data). Replacing the same target folder is not a collision.
 - `skills-ledger.md` (human-readable): one line per install, adopt, uninstall or override: date, skill, source@SHA (`local:<path>@<tree hash>` for adopt), verdict, who approved.
 - Backups: `~/.cache/skill-gate/backups/<name>-<timestamp>/` before any overwrite, and for an adopted skill on uninstall (G4f F1).
 
