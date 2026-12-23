@@ -31,8 +31,8 @@ set -eu
 unset CDPATH || :  # with it, `cd` prints the folder into the listings
 
 repo="MilJav11/skilleto-guard"
-tag="v0.1.2"
-commit="676497ed5bc7e2b0166d8f237b21a0da02151c8c"
+tag="v0.1.3"
+commit="112edc73007441a0ed0c53d8b058a494e4ddec98"
 manifest=".skill-gate-sha256"
 
 fail() { echo "skill-gate: $*" >&2; exit 1; }
