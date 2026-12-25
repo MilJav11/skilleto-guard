@@ -1,13 +1,14 @@
 """Optional Skilleto SDK v1 provider. The CLI itself has no SDK dependency."""
 from pathlib import Path
+import re
 
 from skilleto_sdk import Evidence, Refused, Verdict
 from skilleto_sdk.config import parse, read_object
 from skilleto_sdk.state import safe, snapshot
 
-from .gate import SDK_SCANNER as SCANNER, lock_digest, make_token
-from .model import CATEGORIES, SEVERITIES
-from .state import HOSTS, host_key
+from .gate import SDK_SCANNER as SCANNER, findings_digest, lock_digest, make_token
+from .model import CATEGORIES, SEVERITIES, GateError
+from .state import HOSTS, host_key, validate_lock
 
 CODES = {"PASS": 0, "REVIEW": 10, "BLOCK": 20}
 
@@ -17,13 +18,17 @@ class SkillGuard:
 
     id = "skill_guard"
     installer = "skill-gate"
-    version = "0.1.3+skilleto.1"
+    version = "0.1.3+skilleto.2"
     api_version = 1
+    project_protocol = 2
     recoveries = ("backup", "atomic")
 
     def __init__(self, invoke, cache: Path):
         self.invoke = invoke
-        self.cache = safe(cache)
+        if not cache.is_absolute():
+            raise Refused("Guard cache must be absolute")
+        self.cache_root = cache
+        self.cache = safe(cache.resolve())
 
     def lock(self, request):
         if (HOSTS.get(request.host.id) != request.host.directory
@@ -36,28 +41,33 @@ class SkillGuard:
         path = safe(request.project / filename)
         safe(request.project / "skills-ledger.md")
         lock = read_object(path, {"version": 1, "skills": {}})
-        if (set(lock) != {"version", "skills"} or type(lock["version"]) is not int or lock["version"] != 1
-                or not isinstance(lock["skills"], dict)
-                or not all(isinstance(item, dict) for item in lock["skills"].values())):
-            raise Refused("invalid project lock")
-        return lock["skills"]
+        try:
+            return validate_lock(lock, path)["skills"]
+        except GateError as exc:
+            raise Refused("invalid project lock") from exc
 
     @staticmethod
     def _ledger(request):
         path = safe(request.project / "skills-ledger.md")
         return path.read_bytes() if path.exists() else b""
 
-    def _verify_append(self, request, before, action, verdict):
-        prior = before or b"# skill-gate ledger\n\n"
-        after = self._ledger(request).replace(b"\r\n", b"\n")
-        prior = prior.replace(b"\r\n", b"\n")
-        lines = after[len(prior):].decode("utf-8").splitlines()
-        fields = lines[0].split(" | ") if len(lines) == 1 else []
+    def _ledger_status(self, request, before, action, verdict, operation, warnings):
+        """A missing ledger line must not turn a verified, committed write into a failed operation."""
+        if warnings == ["ledger_write_failed"]:
+            return ("ledger_write_failed",)
+        if warnings:
+            raise Refused("unknown Guard warning")
+        try:
+            after = self._ledger(request)
+            lines = after[len(before):].decode("utf-8").splitlines()
+        except (OSError, UnicodeError, Refused):
+            return ("ledger_unverified",)
         skill = request.skill
-        if (not after.startswith(prior) or len(fields) != 7
-                or fields[1:5] != [action, skill.name, f"github.com/{skill.source}@{skill.revision}", verdict]
-                or fields[6].split(" ", 1)[0] != request.host.id):
-            raise Refused("unexpected Guard ledger change")
+        expected = [action, skill.name, f"github.com/{skill.source}@{skill.revision}", verdict]
+        matches = sum(len(fields) == 7 and fields[1:5] == expected
+                      and fields[6].split(" ")[:2] == [request.host.id, operation]
+                      for fields in (line.split(" | ") for line in lines))
+        return () if after.startswith(before) and matches == 1 else ("ledger_unverified",)
 
     def _run(self, argv):
         code, stdout = self.invoke(argv)
@@ -77,9 +87,9 @@ class SkillGuard:
         return ["--host", request.host.id, "--scope", "project", "--project", str(request.project)]
 
     @staticmethod
-    def _identity(skill, data):
+    def _identity(skill, data, scanner):
         expected = {"name": skill.name, "source": f"github.com/{skill.source}", "sha": skill.revision,
-                    "skill_path": skill.path, "scanners": [SCANNER]}
+                    "skill_path": skill.path, "scanners": [scanner]}
         if (any(data.get(k) != v for k, v in expected.items()) or data.get("skill_name") not in (None, skill.name)
                 or "override" in data):
             raise Refused("unverified Guard source, name or scanner")
@@ -95,9 +105,12 @@ class SkillGuard:
             raise Refused("Guard verdict does not match exit code")
         if verdict == "BLOCK":
             return Evidence(Verdict.BLOCK)
-        self._identity(skill, data)
-        folder = safe(self.cache / "quarantine" / skill.revision / skill.name)
-        if data.get("quarantine") != str(folder) or not isinstance(data.get("findings"), list):
+        self._identity(skill, data, SCANNER)
+        relative = Path("quarantine") / skill.revision / skill.name
+        folder = safe(self.cache / relative)
+        logical = self.cache_root / relative
+        if (data.get("quarantine") not in (str(folder), str(logical)) or logical.resolve() != folder
+                or not isinstance(data.get("findings"), list)):
             raise Refused("unexpected quarantine or missing findings")
         tree, _ = snapshot(folder)
         token = make_token(skill.name, skill.revision, tree)
@@ -111,9 +124,11 @@ class SkillGuard:
             if (f["severity"] in ("HIGH", "CRITICAL") or f["category"] in ("scanner_error", "scanner_partial")
                     or (f["severity"] == "MEDIUM" and verdict == "PASS")):
                 raise Refused("unsafe or incomplete Guard scan")
-            findings.append(f"{f['severity']} {f['rule']} {f['message']}")
+            findings.append(f"{f['severity']} {f['rule']} {f['category']} {f.get('source')} "
+                            f"{f.get('file')}:{f.get('line')} {f['message']}")
         return Evidence(Verdict[verdict], tuple(findings), tree, token,
-                        (f"skillspector@{SCANNER['version']}@{SCANNER['commit']}",))
+                        (f"skillspector@{SCANNER['version']}@{SCANNER['commit']}",),
+                        findings_digest(data["findings"]))
 
     def install(self, proposal):
         request, evidence = proposal.request, proposal.evidence
@@ -125,19 +140,31 @@ class SkillGuard:
         review = evidence.verdict == Verdict.REVIEW
         ledger = self._ledger(request)
         args = ["install", *self._source(request.skill), *self._project(request),
-                "--token", evidence.token, "--expected-verdict", evidence.verdict.name]
+                "--token", evidence.token, "--expected-verdict", evidence.verdict.name,
+                "--install-id", proposal.install_id, "--expected-findings", evidence.findings_digest]
         _, entry = self._run(args + (["--accept-review"] if review else []))
-        self._verify_append(request, ledger, "install", evidence.verdict.name)
+        warnings = entry.pop("warnings", [])
         if (entry.get("verdict") != evidence.verdict.name or entry.get("accept_review") is not review
-                or self._entries(request) != {**before, key: entry}):
+                or entry.get("install_id") != proposal.install_id or self._entries(request).get(key) != entry):
             raise Refused("unexpected Guard installation result")
+        return self._ledger_status(request, ledger, "install", evidence.verdict.name, proposal.install_id, warnings)
 
     def verify(self, receipt):
         request = receipt.request
         _, key = self.lock(request)
         entry = self._entries(request).get(key, {})
-        self._identity(request.skill, entry)
+        # Compare with the evidence recorded at installation, even after a provider or scanner upgrade.
+        if len(receipt.scanners) != 1:
+            raise Refused("missing historical scanner evidence")
+        pin = re.fullmatch(r"skillspector@(\d+\.\d+\.\d+)@([0-9a-f]{40})", receipt.scanners[0])
+        if pin is None:
+            raise Refused("invalid historical scanner evidence")
+        self._identity(request.skill, entry, {"name": "skillspector", "version": pin[1], "commit": pin[2]})
+        # The first development snapshot had no install IDs in the Guard lock.
+        legacy = receipt.installer_version == "0.1.3+skilleto.1" and "install_id" not in entry
         if (entry.get("path") != str(request.target) or entry.get("scope") != "project"
+                or (not legacy and entry.get("install_id") != receipt.install_id)
+                or entry.get("verdict") != receipt.gate_verdict
                 or entry.get("host") != request.host.id or entry.get("backup", True) is not None
                 or entry.get("verdict") not in ("PASS", "REVIEW")
                 or entry.get("accept_review") is not (entry["verdict"] == "REVIEW")
@@ -145,21 +172,37 @@ class SkillGuard:
             raise Refused("Guard installation record mismatch")
         return entry
 
+    def verify_absent(self, request):
+        _, key = self.lock(request)
+        if key in self._entries(request) or safe(request.target).exists():
+            raise Refused("Guard entry or target still present")
+
     def uninstall(self, removal):
+        return self._remove(removal, removal.backup.name[:32], "uninstall")
+
+    def forget_missing(self, plan):
+        return self._remove(plan, plan.operation_id, "forget")
+
+    def _remove(self, removal, operation, action):
         receipt = removal.receipt
         request = receipt.request
         name = request.skill.name
-        _, key = self.lock(request)
-        before = self._entries(request)
         entry = self.verify(receipt)
-        if before.pop(key, None) != entry:
+        if entry != removal.approved_lock:
             raise Refused("Guard lock changed")
         ledger = self._ledger(request)
-        _, data = self._run(["uninstall", name, *self._project(request),
-                             "--expected-tree", removal.current_hash, "--expected-lock", lock_digest(entry),
-                             "--archive-id", removal.backup.name[:32], "--recovery", receipt.recovery])
-        self._verify_append(request, ledger, "uninstall", entry["verdict"])
-        expected = {"name": name, "scope": "project", "host": request.host.id,
-                    "backup": str(removal.backup), "restored_backup": False}
-        if data != expected or self._entries(request) != before:
+        args = ["uninstall", name, *self._project(request), "--expected-lock", lock_digest(entry)]
+        expected = {"name": name, "scope": "project", "host": request.host.id, "restored_backup": False}
+        if action == "forget":
+            args.extend(["--operation-id", operation, "--forget-missing"])
+            expected["forgotten"] = True
+        else:
+            args.extend(["--expected-tree", removal.current_hash, "--archive-id", operation,
+                         "--recovery", receipt.recovery])
+            expected["backup"] = str(removal.backup)
+        _, data = self._run(args)
+        warnings = data.pop("warnings", [])
+        if data != expected:
             raise Refused("unexpected Guard removal result")
+        self.verify_absent(request)
+        return self._ledger_status(request, ledger, action, entry["verdict"], operation, warnings)

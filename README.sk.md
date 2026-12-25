@@ -199,8 +199,11 @@ vypíše `cd <dir>`, `claude` a `rm -rf <dir>`. Nie je to sandbox: skúška bež
 
 **Claude Code** je jediný hostiteľ s vynucovaním (hooky a pravidlá oprávnení, `skill-gate enable claude-code`). Text skillu je
 určený aj pre Codex CLI, Gemini CLI a OpenCode, ale vynucovanie pre ne zatiaľ nie je. `check`, `list` a `audit` fungujú z
-akéhokoľvek shellu, no vo v0.1 `install` zapisuje len do `.claude/skills`; Codex a Gemini CLI čítajú `.agents/skills`, OpenCode
-oba. Ich dokumentácia (čítaná 2026-12-14) nepopisuje fungujúce „ask“ na úrovni hooku. Podrobnosti: [poznámky o schopnostiach
+akéhokoľvek shellu. Predvoleným cieľom `install` je `.claude/skills`. Experimentálne
+[rozhranie pre projekty](docs/project-hosts.md) pridáva explicitné ciele pre Codex (`.agents/skills`)
+a Claude Code, samostatné záznamy a archiváciu pri odinštalovaní. Pred použitím v zdieľanom projekte
+si prečítajte poznámky ku kompatibilite súboru so záznamami inštalácií.
+Dokumentácia ostatných hostiteľov (čítaná 2026-12-14) nepopisuje fungujúce „ask“ na úrovni hooku. Podrobnosti: [poznámky o schopnostiach
 hostiteľov](docs/G2-host-capabilities.md).
 
 ## Limity

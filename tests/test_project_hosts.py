@@ -1,9 +1,15 @@
 """Host-aware CLI engine tests, no Skilleto import or network needed."""
+from dataclasses import replace
+import os
+from pathlib import Path
+import subprocess
+import sys
 from unittest.mock import patch
 
-from skill_gate.gate import audit, check, install, lock_digest, uninstall
+from skill_gate.gate import adopt, audit, check, install, lock_digest, uninstall
 from skill_gate.model import GateError
-from skill_gate.state import host_key, load_lock
+from skill_gate.state import exclusive, host_key, load_lock
+from skill_gate import realio
 from skill_gate.treehash import tree_hash
 from tests.test_gate import GateTestCase
 
@@ -13,13 +19,15 @@ class ProjectHosts(GateTestCase):
         super().setUp()
         self.publish("clean")
         self.rt = self.runtime()
-        self.token = check("owner/repo", "clean", self.rt).token
+        result = check("owner/repo", "clean", self.rt)
+        self.token = result.token
+        self.findings = result.to_dict()["findings_digest"]
         self.lock = self.paths.lock_file("project", self.project)
         self.target = self.project / ".agents/skills/clean"
 
     def put(self, host="codex", verdict="PASS", **kwargs):
         return install("owner/repo", "clean", "project", self.token, self.rt, self.project,
-                       host=host, expected_verdict=verdict, **kwargs)
+                       host=host, expected_verdict=verdict, expected_findings=self.findings, **kwargs)
 
     def plan(self, entry):
         return dict(host=entry["host"], expected_tree=tree_hash(self.target),
@@ -30,6 +38,7 @@ class ProjectHosts(GateTestCase):
 
     def test_codex_only_and_independent_peer(self):
         codex = self.put()
+        self.assertEqual(load_lock(self.lock)["version"], 2)
         self.assertTrue(self.target.is_dir())
         self.assertFalse((self.project / ".claude").exists())
         claude = self.put("claude-code")
@@ -41,6 +50,173 @@ class ProjectHosts(GateTestCase):
         self.assertFalse(self.target.exists())
         self.assertEqual(load_lock(self.lock)["skills"], {"clean": claude})
         self.assertTrue((self.project / ".claude/skills/clean").is_dir())
+        self.assertEqual(load_lock(self.lock)["version"], 2)
+
+    def test_existing_legacy_records_survive_lock_upgrade_and_downgrade(self):
+        from skill_gate.state import save_lock
+        original = {"version": 1, "skills": {"other": {"name": "other", "path": str(self.project / "other")}}}
+        save_lock(self.lock, original)
+        entry = self.put("claude-code")
+        # A v1 client rejects this version before doing anything with the Claude key.
+        self.assertEqual(load_lock(self.lock)["version"], 2)
+        self.remove(host="claude-code", expected_tree=entry["tree_hash"], expected_lock=lock_digest(entry),
+                    archive_id="a" * 32, recovery="backup")
+        self.assertEqual(load_lock(self.lock), original)
+
+    def test_adopt_refuses_both_managed_hosts(self):
+        codex, claude = self.put(), self.put("claude-code")
+        for entry in (codex, claude):
+            with self.assertRaises(GateError):
+                adopt(entry["path"], self.rt, self.project)
+        self.assertEqual(load_lock(self.lock)["skills"], {"codex:clean": codex, "clean": claude})
+
+    def test_scanner_findings_changed_without_verdict_change(self):
+        from tests.test_gate import skillspector_issue, skillspector_report
+        self.scanner.report = skillspector_report([skillspector_issue("LP3", "MEDIUM")])
+        first = check("owner/repo", "clean", self.rt)
+        self.assertEqual(first.verdict.verdict, "REVIEW")
+        self.findings = first.to_dict()["findings_digest"]
+        self.scanner.report = skillspector_report([skillspector_issue("E1", "MEDIUM")])
+        with self.assertRaisesRegex(GateError, "findings changed"):
+            self.put(verdict="REVIEW", accept_review=True)
+        self.assertFalse(self.target.exists())
+
+    def test_peer_changed_during_copy(self):
+        import shutil
+        codex = self.put()
+        copy = shutil.copytree
+        def edit(*args, **kwargs):
+            result = copy(*args, **kwargs)
+            (self.target / "owner.txt").write_bytes(b"keep")
+            return result
+        with patch("skill_gate.gate.shutil.copytree", side_effect=edit), self.assertRaisesRegex(GateError, "other host"):
+            self.put("claude-code")
+        self.assertEqual(load_lock(self.lock)["skills"], {"codex:clean": codex})
+        self.assertFalse((self.project / ".claude/skills/clean").exists())
+
+    def test_rollback_retains_edits(self):
+        def fail(*args):
+            (self.target / "owner.txt").write_bytes(b"keep")
+            raise OSError("disk")
+        with patch("skill_gate.gate.save_lock", side_effect=fail), self.assertRaisesRegex(GateError, "preserved tree"):
+            self.put()
+        saved, = self.target.parent.parent.glob(".gate-recovery-*/clean/owner.txt")
+        self.assertEqual(saved.read_bytes(), b"keep")
+        self.assertFalse(self.target.exists())
+        self.assertFalse(self.lock.exists())
+
+    def test_interrupt_after_lock_replace_keeps_committed_tree(self):
+        from skill_gate.state import save_lock
+        def interrupt(*args):
+            save_lock(*args)
+            raise KeyboardInterrupt
+        with patch("skill_gate.gate.save_lock", side_effect=interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.put()
+            entry = load_lock(self.lock)["skills"]["codex:clean"]
+            plan = self.plan(entry)
+            with self.assertRaises(KeyboardInterrupt):
+                self.remove(**plan)
+        self.assertFalse(self.target.exists())
+        archive = self.project / ".skilleto/backups" / (plan["archive_id"] + "-clean")
+        self.assertEqual(tree_hash(archive), entry["tree_hash"])
+        self.assertEqual(load_lock(self.lock)["skills"], {})
+
+    def test_second_cache_cannot_commit_during_project_save(self):
+        from skill_gate.state import save_lock
+        other = replace(self.rt, paths=replace(self.paths, cache=self.tmp / "second"))
+        def save(*args):
+            with self.assertRaisesRegex(GateError, "another project write"):
+                install("owner/repo", "clean", "project", self.token, other, self.project, host="claude-code",
+                        expected_verdict="PASS", expected_findings=self.findings)
+            save_lock(*args)
+        with patch("skill_gate.gate.save_lock", side_effect=save):
+            entry = self.put()
+            self.assertEqual(load_lock(self.lock)["skills"], {"codex:clean": entry})
+            self.remove(**self.plan(entry))
+        self.assertFalse((self.project / ".claude/skills/clean").exists())
+
+    def test_forget_never_deletes_the_target(self):
+        entry = self.put()
+        args = dict(host="codex", expected_lock=lock_digest(entry), archive_id="a" * 32, forget_missing=True)
+        with self.assertRaises(GateError):
+            self.remove(**args)
+        dest = self.tmp / "owner-copy"
+        self.target.rename(dest)
+        with self.assertRaises(GateError):
+            self.remove(**{**args, "expected_lock": "0" * 64})
+        self.assertTrue(self.remove(**args)["forgotten"])
+        self.assertTrue((dest / "SKILL.md").is_file())
+        self.assertEqual(load_lock(self.lock), {"version": 1, "skills": {}})
+
+    def test_backup_cleanup_error_precedes_rename(self):
+        entry = self.put()
+        plan = dict(self.plan(entry), recovery="backup")
+        def fail_cleanup(directory, *args):
+            directory.cleanup()
+            raise OSError("cleanup")
+        with patch("tempfile.TemporaryDirectory.__exit__", fail_cleanup), self.assertRaises(OSError):
+            self.remove(**plan)
+        self.assertTrue(self.target.is_dir())
+        self.assertEqual(load_lock(self.lock)["skills"]["codex:clean"], entry)
+
+    def redirect(self, real, link):
+        real.mkdir(parents=True)
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(real), str(link))
+        else:
+            self.make_symlink(real, link)
+
+    def test_redirected_user_roots_and_untrusted_descendant(self):
+        home, data = self.tmp / "home-link", self.tmp / "data-link"
+        self.redirect(self.tmp / "home-real", home)
+        self.redirect(self.tmp / "data-real", data)
+        rt = replace(self.rt, paths=replace(self.paths, home=home, data=data))
+        install("owner/repo", "clean", "user", self.token, rt, self.project)
+        uninstall("clean", "user", rt, self.project)
+        self.assertTrue((data / "skills-ledger.md").is_file())
+        self.redirect(self.tmp / "elsewhere", self.project / ".agents")
+        with self.assertRaises(GateError):
+            self.put()
+        self.assertFalse((self.tmp / "elsewhere/skills").exists())
+
+    def test_process_lock_excludes_a_second_writer(self):
+        probe = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from skill_gate.state import exclusive, GateError
+try:
+    with exclusive(Path(sys.argv[2]), wait=0.15):
+        print("acquired")
+except GateError as exc:
+    print(exc)
+"""
+        def attempt():
+            return subprocess.check_output([sys.executable, "-I", "-c", probe, str(Path(__file__).resolve().parents[1]),
+                                            str(self.paths.cache)], text=True, timeout=15)
+        with exclusive(self.paths.cache):
+            self.assertIn("another skill-gate run", attempt())
+        self.assertEqual(attempt().strip(), "acquired")
+
+    def test_windows_scanner_stdout_is_exclusive_and_timeout_propagates(self):
+        if os.name != "nt":
+            self.skipTest("Windows scanner capture")
+        report = self.tmp / "report.json"
+        args = ["skillspector", "scan", "folder", "--format", "json", "--output", str(report)]
+        def run(argv, **kwargs):
+            self.assertEqual(argv, args[:-2])
+            kwargs["stdout"].write(b'{"ok":true}')
+            return subprocess.CompletedProcess(argv, 0, None, b"diagnostic")
+        with patch.object(realio.subprocess, "run", side_effect=run):
+            self.assertEqual(realio.scanner_runner(args, 2), (0, "", "diagnostic"))
+            with self.assertRaises(FileExistsError):
+                realio.scanner_runner(args, 2)
+        self.assertEqual(report.read_bytes(), b'{"ok":true}')
+        with patch.object(realio.subprocess, "run", side_effect=subprocess.TimeoutExpired("scanner", 2)):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                realio.scanner_runner(args[:-1] + [str(self.tmp / "timeout.json")], 2)
 
     def test_no_overwrites_or_different_peer(self):
         self.put()

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import threading
@@ -115,7 +116,7 @@ def holds_lock(cache: Path) -> bool:
 
 
 @contextmanager
-def exclusive(cache: Path, wait: float = LOCK_WAIT):
+def exclusive(cache: Path, wait: float = LOCK_WAIT, *, project_write=False):
     """One check, install, adopt, try or uninstall at a time per cache folder (flock on `<cache>/gate.lock`).
 
     Two runs share the quarantine, scan and lock files: a second `check` could empty the folder the first one was reading,
@@ -126,14 +127,17 @@ def exclusive(cache: Path, wait: float = LOCK_WAIT):
     if not _IN_PROCESS.acquire(timeout=wait):
         raise GateError("another skill-gate run is still working; try again later")
     try:
-        path = Path(cache) / "gate.lock"
+        path = Path(cache) / (".skill-gate.write.lock" if project_write else "gate.lock")
         if str(path) in _HELD:
+            if project_write:
+                raise GateError("another project write is active")
             yield
             return
         def open_lock() -> int:
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                if path.is_symlink() or path.resolve() != path.parent.resolve() / path.name:
+                if (path.is_symlink() or path.resolve() != path.parent.resolve() / path.name
+                        or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1))):
                     raise GateError(f"refusing redirected lock: {path}")
                 return os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
                                | getattr(os, "O_CLOEXEC", 0), 0o600)
@@ -144,6 +148,9 @@ def exclusive(cache: Path, wait: float = LOCK_WAIT):
         try:
             while True:
                 try:
+                    info = os.fstat(fd)
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        raise GateError(f"unsafe lock file: {path}")
                     if os.name == "nt":
                         try:
                             msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
@@ -187,12 +194,30 @@ def load_lock(path: Path) -> dict:
         lock = json.loads(text)
     except json.JSONDecodeError as exc:
         raise LockError(f"invalid JSON in lock file {path}: {exc}") from exc
+    return validate_lock(lock, path)
+
+
+def validate_lock(lock: dict, path: Path) -> dict:
     if (not isinstance(lock, dict)
             or set(lock) != {"version", "skills"}
-            or lock["version"] is True or not isinstance(lock["version"], int) or lock["version"] != 1
+            or type(lock["version"]) is not int or lock["version"] not in (1, 2)
             or not isinstance(lock["skills"], dict)
             or any(not isinstance(value, dict) for value in lock["skills"].values())):
         raise LockError(f"unexpected lock file shape in {path}")
+    managed = False
+    for key, entry in lock["skills"].items():
+        if "host" not in entry and "install_id" not in entry:
+            continue
+        managed = True
+        host, name = entry.get("host"), entry.get("name")
+        if (not isinstance(host, str) or host not in HOSTS or not isinstance(name, str)
+                or key != host_key(host, name) or entry.get("scope") != "project"):
+            raise LockError(f"invalid managed entry in {path}")
+        if "install_id" in entry and (lock["version"] != 2 or not isinstance(entry["install_id"], str)
+                                      or not re.fullmatch("[0-9a-f]{32}", entry["install_id"])):
+            raise LockError(f"invalid install ID in {path}")
+    if lock["version"] == 2 and not managed:
+        raise LockError(f"version 2 requires a managed entry in {path}")
     return lock
 
 
@@ -223,12 +248,15 @@ def append_ledger(path: Path, when: str, action: str, name: str, source: str,
     line = f"- {when} | {action} | {name} | {source}@{sha} | {verdict} | by {user}"
     if note:
         line += f" | {note}"
-    if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("w", encoding="utf-8") as fh:
-            fh.write("# skill-gate ledger\n\n")
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(line + "\n")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as fh:
+        if fh.tell() == 0:
+            line = "# skill-gate ledger\n\n" + line
+        else:
+            fh.seek(-1, os.SEEK_END)
+            if fh.read(1) != b"\n":
+                line = "\n" + line
+        fh.write((line + "\n").encode("utf-8"))
 
 
 def make_backup(path: Path, backups: Path, name: str, stamp: str) -> Path:

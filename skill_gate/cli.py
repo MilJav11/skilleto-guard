@@ -85,6 +85,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("install", help="install a checked skill into a skill folder", allow_abbrev=False)
     p.add_argument("--host", choices=HOSTS, help="new project copy only, tracked per host")
     p.add_argument("--expected-verdict", choices=("PASS", "REVIEW"))
+    p.add_argument("--expected-findings", help="findings_digest from the approved check")
+    p.add_argument("--install-id", help="32 lowercase hex digits for a host-managed install")
     p.add_argument("source")
     p.add_argument("--skill", required=True)
     p.add_argument("--path", default=None)
@@ -106,7 +108,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--host", choices=HOSTS)
     p.add_argument("--expected-tree")
     p.add_argument("--expected-lock")
-    p.add_argument("--archive-id")
+    p.add_argument("--archive-id", "--operation-id")
+    p.add_argument("--forget-missing", action="store_true", help="remove only a managed record whose folder is missing")
     p.add_argument("--recovery", choices=("backup", "atomic"))
     p.add_argument("name")
     p.add_argument("--scope", required=True, choices=("project", "user"))
@@ -252,8 +255,11 @@ def _cmd_check(args, rt, stdout, stderr) -> int:
 def _cmd_install(args, rt, stdout, stderr) -> int:
     entry = gate_install(args.source, args.skill, args.scope, args.token, rt, args.project,
                          accept_review=args.accept_review, path=args.path, override=args.override,
-                         host=args.host, expected_verdict=args.expected_verdict)
+                         host=args.host, expected_verdict=args.expected_verdict, install_id=args.install_id,
+                         expected_findings=args.expected_findings)
     _emit(entry, stdout)
+    for warning in entry.get("warnings", []):
+        print(f"skill-gate: installation committed with warning: {warning}", file=stderr)
     if "override" in entry:
         print(f"installed {entry['name']} ({entry['verdict']}, owner override) into {entry['path']}", file=stderr)
     else:
@@ -290,8 +296,13 @@ def _cmd_adopt(args, rt, stdout, stderr) -> int:
 def _cmd_uninstall(args, rt, stdout, stderr) -> int:
     result = gate_uninstall(args.name, args.scope, rt, args.project, host=args.host,
                             expected_tree=args.expected_tree, expected_lock=args.expected_lock,
-                            archive_id=args.archive_id, recovery=args.recovery)
+                            archive_id=args.archive_id, recovery=args.recovery, forget_missing=args.forget_missing)
     _emit(result, stdout)
+    for warning in result.get("warnings", []):
+        print(f"skill-gate: removal committed with warning: {warning}", file=stderr)
+    if result.get("forgotten"):
+        print(f"forgot missing {result['name']} in project scope", file=stderr)
+        return 0
     print(f"uninstalled {result['name']} from {result['scope']} scope", file=stderr)
     if result.get("moved_to"):  # G4f F1: an adopted folder is kept in the backups folder
         print(f"the folder was moved to {result['moved_to']} (not deleted)", file=stderr)
