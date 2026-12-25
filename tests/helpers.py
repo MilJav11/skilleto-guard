@@ -178,6 +178,14 @@ class FakeScanner:
 
 
 class TempDirTest(unittest.TestCase):
+    def make_symlink(self, target, link):
+        try:
+            Path(link).symlink_to(target, target_is_directory=Path(target).is_dir())
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                self.skipTest("Windows requires Developer Mode or the symlink privilege")
+            raise
+
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp = Path(self._tmp.name)

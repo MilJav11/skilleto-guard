@@ -27,7 +27,7 @@ def unexpected(top, expected):
     found, folders = [], [top]
     while folders:
         for entry in os.scandir(folders.pop()):
-            path = os.path.relpath(entry.path, ROOT)
+            path = Path(entry.path).relative_to(ROOT).as_posix()
             # __pycache__ (v0.1.1 left one) is never read, see above; runtime-backups holds old versions; a module name cannot
             # start with a dot (an editor's lock file).
             if entry.name == "__pycache__" or entry.name.startswith(".") or path == "runtime-backups":

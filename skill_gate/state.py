@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import re
@@ -18,7 +17,23 @@ from typing import Mapping
 
 from .model import GateError, LockError, validate_skill_name
 
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
 _SCOPES = ("project", "user")
+HOSTS = {"codex": ".agents", "claude-code": ".claude"}
+
+
+def host_key(host, name):
+    """Keep the original Claude key. Colon cannot occur in a valid skill name."""
+    validate_skill_name(name)
+    if host not in HOSTS:
+        raise GateError("unknown host")
+    return name if host == "claude-code" else f"{host}:{name}"
+
+
 _SHA = re.compile(r"[0-9a-f]{40}")
 
 
@@ -31,7 +46,7 @@ class Paths:
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> "Paths":
-        home = env.get("HOME") or ""
+        home = env.get("HOME") or (env.get("USERPROFILE") if os.name == "nt" else "")
         if not home:
             raise GateError("HOME is not set")
         home_path = Path(home)
@@ -58,11 +73,13 @@ class Paths:
             raise GateError(f"invalid scope: {scope!r} (expected 'project' or 'user')")
         return scope
 
-    def skill_dir(self, scope: str, name: str, project: Path) -> Path:
+    def skill_dir(self, scope: str, name: str, project: Path, host: str = "claude-code") -> Path:
         self._check_scope(scope)
         validate_skill_name(name)
+        if host not in HOSTS or (host != "claude-code" and scope != "project"):
+            raise GateError("unsupported host or scope")
         base = project if scope == "project" else self.home
-        return base / ".claude" / "skills" / name
+        return base / HOSTS[host] / "skills" / name
 
     def skill_roots(self, scope: str, project: Path) -> list[Path]:
         self._check_scope(scope)
@@ -116,7 +133,10 @@ def exclusive(cache: Path, wait: float = LOCK_WAIT):
         def open_lock() -> int:
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                return os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+                if path.is_symlink() or path.resolve() != path.parent.resolve() / path.name:
+                    raise GateError(f"refusing redirected lock: {path}")
+                return os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+                               | getattr(os, "O_CLOEXEC", 0), 0o600)
             except OSError as error:
                 raise GateError(f"cannot open {path}: {error}") from None
 
@@ -124,7 +144,13 @@ def exclusive(cache: Path, wait: float = LOCK_WAIT):
         try:
             while True:
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if os.name == "nt":
+                        try:
+                            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        except PermissionError as exc:
+                            raise BlockingIOError from exc
+                    else:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     if _same_file(fd, path):
                         break
                     new = open_lock()  # the file was replaced while we waited: our lock would exclude nobody

@@ -33,7 +33,7 @@ from .gate import try_skill as gate_try
 from .model import GateError
 from .policy import load_policy
 from .radar import run_radar
-from .state import Paths
+from .state import HOSTS, Paths
 
 POLICY_FILE = Path(__file__).resolve().parent.parent / "policy" / "default.json"
 LAUNCHER_PATH = Path(__file__).resolve().parent.parent / "bin" / "skill-gate"
@@ -83,6 +83,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--path", default=None)
 
     p = sub.add_parser("install", help="install a checked skill into a skill folder", allow_abbrev=False)
+    p.add_argument("--host", choices=HOSTS, help="new project copy only, tracked per host")
+    p.add_argument("--expected-verdict", choices=("PASS", "REVIEW"))
     p.add_argument("source")
     p.add_argument("--skill", required=True)
     p.add_argument("--path", default=None)
@@ -100,7 +102,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--accept-review", action="store_true")
     p.add_argument("--override", default=None)
 
-    p = sub.add_parser("uninstall", help="remove an installed skill using the lock")
+    p = sub.add_parser("uninstall", help="remove an installed skill using the lock", allow_abbrev=False)
+    p.add_argument("--host", choices=HOSTS)
+    p.add_argument("--expected-tree")
+    p.add_argument("--expected-lock")
+    p.add_argument("--archive-id")
+    p.add_argument("--recovery", choices=("backup", "atomic"))
     p.add_argument("name")
     p.add_argument("--scope", required=True, choices=("project", "user"))
     p.add_argument("--project", default=".")
@@ -244,7 +251,8 @@ def _cmd_check(args, rt, stdout, stderr) -> int:
 
 def _cmd_install(args, rt, stdout, stderr) -> int:
     entry = gate_install(args.source, args.skill, args.scope, args.token, rt, args.project,
-                         accept_review=args.accept_review, path=args.path, override=args.override)
+                         accept_review=args.accept_review, path=args.path, override=args.override,
+                         host=args.host, expected_verdict=args.expected_verdict)
     _emit(entry, stdout)
     if "override" in entry:
         print(f"installed {entry['name']} ({entry['verdict']}, owner override) into {entry['path']}", file=stderr)
@@ -280,7 +288,9 @@ def _cmd_adopt(args, rt, stdout, stderr) -> int:
 
 
 def _cmd_uninstall(args, rt, stdout, stderr) -> int:
-    result = gate_uninstall(args.name, args.scope, rt, args.project)
+    result = gate_uninstall(args.name, args.scope, rt, args.project, host=args.host,
+                            expected_tree=args.expected_tree, expected_lock=args.expected_lock,
+                            archive_id=args.archive_id, recovery=args.recovery)
     _emit(result, stdout)
     print(f"uninstalled {result['name']} from {result['scope']} scope", file=stderr)
     if result.get("moved_to"):  # G4f F1: an adopted folder is kept in the backups folder

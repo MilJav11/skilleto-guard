@@ -178,11 +178,11 @@ class CheckTest(GateTestCase):
         self.assertFalse((result.quarantine / "planted.md").exists())
 
     def test_symlink_escape_and_binary_block(self):
-        for kind in ["symlink", "binary"]:
+        for kind in ["binary", "symlink"]:
             with self.subTest(kind=kind):
                 source = self.publish("clean")
                 if kind == "symlink":
-                    os.symlink("../../../../etc/passwd", source / "escape")
+                    self.make_symlink("../../../../etc/passwd", source / "escape")
                 else:
                     (source / "blob.bin").write_bytes(b"\x7fELF\x00\x00")
                 self.archives[SHA] = repo_tarball({"skills/clean": source})
@@ -276,7 +276,7 @@ class InstallTest(GateTestCase):
         result = self.checked("clean")
         skills = self.project / ".claude/skills"
         skills.mkdir(parents=True)
-        os.symlink(self.tmp, skills / "clean")
+        self.make_symlink(self.tmp, skills / "clean")
         with self.assertRaises(GateError):
             install("owner/repo", "clean", "project", result.token, self.runtime(), self.project)
 
@@ -749,7 +749,10 @@ class NameCollisionTest(GateTestCase):
         self.publish("clean")
         helper = self.project / ".claude/skills/helper"
         helper.mkdir(parents=True)
-        os.mkfifo(helper / "SKILL.md")  # must not block
+        with self.subTest(kind="fifo"):
+            if not hasattr(os, "mkfifo"):
+                self.skipTest("no POSIX FIFO support")
+            os.mkfifo(helper / "SKILL.md")  # must not block
         weird = self.project / ".claude/skills/weird"
         weird.mkdir()
         (weird / "SKILL.md").write_bytes(b"---\nname: \xff\xfe\n---\n")
@@ -764,16 +767,16 @@ class NameCollisionTest(GateTestCase):
         outside.write_text("---\nname: clean\ndescription: x\n---\n", encoding="utf-8")
         helper = self.project / ".claude/skills/helper"
         helper.mkdir(parents=True)
-        os.symlink(outside, helper / "SKILL.md")
+        self.make_symlink(outside, helper / "SKILL.md")
         linked = self.project / ".claude/skills/linked"
-        os.symlink(self.tmp / "published" / "clean", linked)  # a symlinked folder: its name counts, its content not
+        self.make_symlink(self.tmp / "published" / "clean", linked)  # count the folder name only
         self.try_install()
 
     def test_symlinked_folder_name_counts(self):
         self.publish("clean")
         (self.project / ".agents/skills").mkdir(parents=True)
-        os.symlink(self.tmp, self.project / ".agents/skills/clean")
-        self.assert_refused(".agents/skills/clean")
+        self.make_symlink(self.tmp, self.project / ".agents/skills/clean")
+        self.assert_refused(Path(".agents/skills/clean"))
 
     def test_override_install_is_guarded_too(self):
         self.publish("clean")
