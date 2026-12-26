@@ -1,5 +1,6 @@
 """Host-aware CLI engine tests, no Skilleto import or network needed."""
 from dataclasses import replace
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -17,16 +18,16 @@ from tests.test_gate import GateTestCase
 class ProjectHosts(GateTestCase):
     def setUp(self):
         super().setUp()
-        self.publish("clean")
+        self.publish("test")
         self.rt = self.runtime()
-        result = check("owner/repo", "clean", self.rt)
+        result = check("owner/repo", "test", self.rt)
         self.token = result.token
         self.findings = result.to_dict()["findings_digest"]
         self.lock = self.paths.lock_file("project", self.project)
-        self.target = self.project / ".agents/skills/clean"
+        self.target = self.project / ".agents/skills/test"
 
     def put(self, host="codex", verdict="PASS", **kwargs):
-        return install("owner/repo", "clean", "project", self.token, self.rt, self.project,
+        return install("owner/repo", "test", "project", self.token, self.rt, self.project,
                        host=host, expected_verdict=verdict, expected_findings=self.findings, **kwargs)
 
     def plan(self, entry):
@@ -34,7 +35,7 @@ class ProjectHosts(GateTestCase):
                     expected_lock=lock_digest(entry), archive_id="a" * 32, recovery="atomic")
 
     def remove(self, **args):
-        return uninstall("clean", "project", self.rt, self.project, **args)
+        return uninstall("test", "project", self.rt, self.project, **args)
 
     def test_codex_only_and_independent_peer(self):
         codex = self.put()
@@ -42,38 +43,53 @@ class ProjectHosts(GateTestCase):
         self.assertTrue(self.target.is_dir())
         self.assertFalse((self.project / ".claude").exists())
         claude = self.put("claude-code")
-        self.assertEqual(load_lock(self.lock)["skills"], {"codex:clean": codex, "clean": claude})
+        self.assertEqual(load_lock(self.lock)["skills"], {"codex:test": codex, "claude-code:test": claude})
         self.assertEqual(audit(["project"], self.rt, self.project), [])
         with self.assertRaises(GateError):
             self.remove()  # legacy uninstall cannot remove an SDK entry
         self.remove(**self.plan(codex))
         self.assertFalse(self.target.exists())
-        self.assertEqual(load_lock(self.lock)["skills"], {"clean": claude})
-        self.assertTrue((self.project / ".claude/skills/clean").is_dir())
+        self.assertEqual(load_lock(self.lock)["skills"], {"claude-code:test": claude})
+        self.assertTrue((self.project / ".claude/skills/test").is_dir())
         self.assertEqual(load_lock(self.lock)["version"], 2)
 
-    def test_existing_legacy_records_survive_lock_upgrade_and_downgrade(self):
-        from skill_gate.state import save_lock
+    def test_existing_legacy_records_survive_upgrade_without_downgrade(self):
         original = {"version": 1, "skills": {"other": {"name": "other", "path": str(self.project / "other")}}}
-        save_lock(self.lock, original)
+        self.lock.write_text(json.dumps(original), encoding="utf-8")
+        self.assertIn("claude-code:other", load_lock(self.lock)["skills"])
+        self.assertEqual(json.loads(self.lock.read_bytes()), original)
         entry = self.put("claude-code")
         # A v1 client rejects this version before doing anything with the Claude key.
         self.assertEqual(load_lock(self.lock)["version"], 2)
         self.remove(host="claude-code", expected_tree=entry["tree_hash"], expected_lock=lock_digest(entry),
                     archive_id="a" * 32, recovery="backup")
-        self.assertEqual(load_lock(self.lock), original)
+        self.assertEqual(json.loads(self.lock.read_bytes()),
+                         {"version": 2, "skills": {"claude-code:other": original["skills"]["other"]}})
+
+    def test_preview_aliases_cannot_claim_one_claude_copy_twice(self):
+        entry = self.put("claude-code")
+        for version in (1, 2):
+            legacy = dict(entry)
+            if version == 1:
+                del legacy["install_id"]
+            both = {"test": legacy, "claude-code:test": legacy}
+            self.lock.write_text(json.dumps({"version": version, "skills": both}), encoding="utf-8")
+            with self.assertRaisesRegex(GateError, "ambiguous"):
+                self.remove(host="claude-code", expected_tree=entry["tree_hash"], expected_lock=lock_digest(legacy),
+                            archive_id="a" * 32, recovery="backup")
+            self.assertTrue(Path(entry["path"]).is_dir())
 
     def test_adopt_refuses_both_managed_hosts(self):
         codex, claude = self.put(), self.put("claude-code")
         for entry in (codex, claude):
             with self.assertRaises(GateError):
                 adopt(entry["path"], self.rt, self.project)
-        self.assertEqual(load_lock(self.lock)["skills"], {"codex:clean": codex, "clean": claude})
+        self.assertEqual(load_lock(self.lock)["skills"], {"codex:test": codex, "claude-code:test": claude})
 
     def test_scanner_findings_changed_without_verdict_change(self):
         from tests.test_gate import skillspector_issue, skillspector_report
         self.scanner.report = skillspector_report([skillspector_issue("LP3", "MEDIUM")])
-        first = check("owner/repo", "clean", self.rt)
+        first = check("owner/repo", "test", self.rt)
         self.assertEqual(first.verdict.verdict, "REVIEW")
         self.findings = first.to_dict()["findings_digest"]
         self.scanner.report = skillspector_report([skillspector_issue("E1", "MEDIUM")])
@@ -91,8 +107,8 @@ class ProjectHosts(GateTestCase):
             return result
         with patch("skill_gate.gate.shutil.copytree", side_effect=edit), self.assertRaisesRegex(GateError, "other host"):
             self.put("claude-code")
-        self.assertEqual(load_lock(self.lock)["skills"], {"codex:clean": codex})
-        self.assertFalse((self.project / ".claude/skills/clean").exists())
+        self.assertEqual(load_lock(self.lock)["skills"], {"codex:test": codex})
+        self.assertFalse((self.project / ".claude/skills/test").exists())
 
     def test_rollback_retains_edits(self):
         def fail(*args):
@@ -100,7 +116,7 @@ class ProjectHosts(GateTestCase):
             raise OSError("disk")
         with patch("skill_gate.gate.save_lock", side_effect=fail), self.assertRaisesRegex(GateError, "preserved tree"):
             self.put()
-        saved, = self.target.parent.parent.glob(".gate-recovery-*/clean/owner.txt")
+        saved, = self.target.parent.parent.glob(".gate-recovery-*/test/owner.txt")
         self.assertEqual(saved.read_bytes(), b"keep")
         self.assertFalse(self.target.exists())
         self.assertFalse(self.lock.exists())
@@ -113,12 +129,12 @@ class ProjectHosts(GateTestCase):
         with patch("skill_gate.gate.save_lock", side_effect=interrupt):
             with self.assertRaises(KeyboardInterrupt):
                 self.put()
-            entry = load_lock(self.lock)["skills"]["codex:clean"]
+            entry = load_lock(self.lock)["skills"]["codex:test"]
             plan = self.plan(entry)
             with self.assertRaises(KeyboardInterrupt):
                 self.remove(**plan)
         self.assertFalse(self.target.exists())
-        archive = self.project / ".skilleto/backups" / (plan["archive_id"] + "-clean")
+        archive = self.project / ".skilleto/backups" / (plan["archive_id"] + "-test")
         self.assertEqual(tree_hash(archive), entry["tree_hash"])
         self.assertEqual(load_lock(self.lock)["skills"], {})
 
@@ -127,14 +143,14 @@ class ProjectHosts(GateTestCase):
         other = replace(self.rt, paths=replace(self.paths, cache=self.tmp / "second"))
         def save(*args):
             with self.assertRaisesRegex(GateError, "another project write"):
-                install("owner/repo", "clean", "project", self.token, other, self.project, host="claude-code",
+                install("owner/repo", "test", "project", self.token, other, self.project, host="claude-code",
                         expected_verdict="PASS", expected_findings=self.findings)
             save_lock(*args)
         with patch("skill_gate.gate.save_lock", side_effect=save):
             entry = self.put()
-            self.assertEqual(load_lock(self.lock)["skills"], {"codex:clean": entry})
+            self.assertEqual(load_lock(self.lock)["skills"], {"codex:test": entry})
             self.remove(**self.plan(entry))
-        self.assertFalse((self.project / ".claude/skills/clean").exists())
+        self.assertFalse((self.project / ".claude/skills/test").exists())
 
     def test_forget_never_deletes_the_target(self):
         entry = self.put()
@@ -147,7 +163,7 @@ class ProjectHosts(GateTestCase):
             self.remove(**{**args, "expected_lock": "0" * 64})
         self.assertTrue(self.remove(**args)["forgotten"])
         self.assertTrue((dest / "SKILL.md").is_file())
-        self.assertEqual(load_lock(self.lock), {"version": 1, "skills": {}})
+        self.assertEqual(load_lock(self.lock), {"version": 2, "skills": {}})
 
     def test_backup_cleanup_error_precedes_rename(self):
         entry = self.put()
@@ -158,7 +174,7 @@ class ProjectHosts(GateTestCase):
         with patch("tempfile.TemporaryDirectory.__exit__", fail_cleanup), self.assertRaises(OSError):
             self.remove(**plan)
         self.assertTrue(self.target.is_dir())
-        self.assertEqual(load_lock(self.lock)["skills"]["codex:clean"], entry)
+        self.assertEqual(load_lock(self.lock)["skills"]["codex:test"], entry)
 
     def redirect(self, real, link):
         real.mkdir(parents=True)
@@ -173,8 +189,8 @@ class ProjectHosts(GateTestCase):
         self.redirect(self.tmp / "home-real", home)
         self.redirect(self.tmp / "data-real", data)
         rt = replace(self.rt, paths=replace(self.paths, home=home, data=data))
-        install("owner/repo", "clean", "user", self.token, rt, self.project)
-        uninstall("clean", "user", rt, self.project)
+        install("owner/repo", "test", "user", self.token, rt, self.project)
+        uninstall("test", "user", rt, self.project)
         self.assertTrue((data / "skills-ledger.md").is_file())
         self.redirect(self.tmp / "elsewhere", self.project / ".agents")
         with self.assertRaises(GateError):
@@ -232,9 +248,9 @@ except GateError as exc:
         with self.assertRaises(GateError):
             self.put(override="not supported for project hosts")
         with self.assertRaises(GateError):
-            install("owner/repo", "clean", "user", self.token, self.rt, self.project, host="codex")
+            install("owner/repo", "test", "user", self.token, self.rt, self.project, host="codex")
         with self.assertRaises(GateError):
-            host_key("unknown", "clean")
+            host_key("unknown", "test")
         self.assertFalse(self.target.exists())
 
     def test_tree_lock_and_archive_id_checked_inside_guard(self):
@@ -248,14 +264,14 @@ except GateError as exc:
         with self.assertRaises(GateError):
             self.remove(**plan)
         self.assertTrue(self.target.is_dir())
-        self.assertEqual(load_lock(self.lock)["skills"], {"codex:clean": entry})
+        self.assertEqual(load_lock(self.lock)["skills"], {"codex:test": entry})
 
     def test_recover_after_lock_write_error(self):
         entry = self.put()
         with patch("skill_gate.gate.save_lock", side_effect=OSError("disk")), self.assertRaises(OSError):
             self.remove(**self.plan(entry))
         self.assertEqual(tree_hash(self.target), entry["tree_hash"])
-        self.assertEqual(load_lock(self.lock)["skills"]["codex:clean"], entry)
+        self.assertEqual(load_lock(self.lock)["skills"]["codex:test"], entry)
 
     def test_no_cross_filesystem_fallback_or_backup_overwrite(self):
         entry = self.put()
@@ -263,7 +279,7 @@ except GateError as exc:
         with patch("pathlib.Path.rename", side_effect=OSError("cross-device")), self.assertRaises(OSError):
             self.remove(**plan)
         self.assertTrue(self.target.is_dir())
-        dest = self.project / ".skilleto/backups" / (plan["archive_id"] + "-clean")
+        dest = self.project / ".skilleto/backups" / (plan["archive_id"] + "-test")
         dest.mkdir()
         with self.assertRaises(GateError):
             self.remove(**plan)

@@ -7,8 +7,10 @@ revision pin and project and user histories. The CLI works without the SDK.
 
 | `--host` | Directory | Key in `skill-gate.lock.json` |
 | --- | --- | --- |
-| `codex` | `.agents/skills/<name>` | `codex:<name>` |
-| `claude-code` | `.claude/skills/<name>` | `<name>` |
+| `codex` | `.agents/skills/test` | `codex:test` |
+| `claude-code` | `.claude/skills/test` | `claude-code:test` |
+
+This example uses a skill named `test`. Every key follows `<host>:<name>`.
 
 Omitting `--host` keeps the existing Claude workflow. Use full flag names,
 including `--scope` and `--project`. Uninstall rejects abbreviated options.
@@ -46,11 +48,15 @@ peer blocks the operation.
 
 - `--install-id` can bind a host's 32-character lowercase hexadecimal
   operation ID to the lock entry. The CLI generates an ID when omitted.
-- A managed installation upgrades the project lock to version 2. Earlier
-  Guard releases refuse the **entire** v2 lock, including legacy entries.
-  Upgrade all writers before using this feature. Removing the last managed
-  entry restores v1. A v1 preview entry without an ID needs the matching old
-  receipt to be recognized by the SDK.
+- **Lock v1 is deprecated.** Guard reads v1 and early v2 records with
+  unprefixed Claude keys. Reading leaves the file untouched. The next
+  successful lock write saves all keys in v2, including user installs,
+  adoption and the default Claude workflow. Empty locks stay at v2.
+  Upgrade all writers first. Older releases refuse the entire v2 lock.
+- Migration preserves entry data and the original installation method.
+  An unprefixed `test` becomes `claude-code:test`. Its presence alongside
+  `claude-code:test` is ambiguous and stops the operation. A matching
+  historical receipt is still required for SDK removal.
 - `.skill-gate.write.lock` coordinates project writers across caches. Leave
   this local file in place, even when idle. Ignore it in version control.
   A competing writer must wait for the active operation to finish and review

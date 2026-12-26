@@ -320,7 +320,7 @@ def _name_collision(rt: Runtime, scope: str, name: str, skill_name: str | None, 
             if sibling and scope_i == "project" and path == str(sibling):
                 continue
             entry_skill_name = entry.get("skill_name")
-            names = {_same_name_key(key)}
+            names = {_same_name_key(key.split(":", 1)[1])}
             label = repr(key)
             if isinstance(path, str):
                 names.add(_same_name_key(Path(path).name))
@@ -616,8 +616,6 @@ def _install_checked(result: CheckResult, scope: str, rt: Runtime, project, acce
     if host:
         entry["host"] = host
         entry["install_id"] = install_id or uuid4().hex
-        # Older CLIs must reject the entire lock before touching a managed Claude copy.
-        lock["version"] = 2
     lock["skills"][key] = entry
     try:
         if host and load_lock(lock_path) != previous:
@@ -714,7 +712,7 @@ def adopt(path_text: str, rt: Runtime, project, token: str | None = None, accept
     if target.is_symlink() or not target.is_dir():
         raise GateError(f"{target} is not a folder")
     lock = load_lock(lock_path)
-    if name in lock["skills"]:
+    if host_key("claude-code", name) in lock["skills"]:
         raise GateError(f"{name!r} is already in the {scope} lock; refusing to adopt it again")
 
     digest = tree_hash(target)
@@ -776,7 +774,7 @@ def adopt(path_text: str, rt: Runtime, project, token: str | None = None, accept
     with _project_writer(scope, project_path):
         if load_lock(lock_path) != lock:
             raise GateError("project lock changed before adoption")
-        lock["skills"][name] = entry
+        lock["skills"][host_key("claude-code", name)] = entry
         save_lock(lock_path, lock)
     if reason is not None:
         note = f"override: {reason}"
@@ -803,10 +801,9 @@ def _archive_project(rt, project, name, host, target, lock_path, ledger_path, lo
 
     def commit_removal():
         remaining = {k: v for k, v in lock["skills"].items() if k != key}
-        version = 2 if any("host" in item for item in remaining.values()) else 1
         if load_lock(lock_path) != lock:
             raise GateError("project lock changed before removal")
-        save_lock(lock_path, {"version": version, "skills": remaining})
+        save_lock(lock_path, {**lock, "skills": remaining})
 
     result = {"name": name, "scope": "project", "host": host, "restored_backup": False}
     if forget_missing:
@@ -893,7 +890,7 @@ def _uninstall(name, scope, rt, project, host, expected_tree, expected_lock, arc
             shutil.move(str(backup_path), str(expected))
             restored = True
 
-    del lock["skills"][name]
+    del lock["skills"][host_key("claude-code", name)]
     save_lock(lock_path, lock)
     append_ledger(ledger_path, rt.now().strftime("%Y-%m-%dT%H:%M:%SZ"), "uninstall", name,
                   entry["source"], entry["sha"], entry["verdict"], rt.user,
@@ -933,7 +930,7 @@ def _uninstall_adopted(name: str, scope: str, entry: dict, folder: Path, lock: d
     else:
         note = "folder was already missing"
 
-    del lock["skills"][name]
+    del lock["skills"][host_key("claude-code", name)]
     save_lock(lock_path, lock)
     append_ledger(ledger_path, rt.now().strftime("%Y-%m-%dT%H:%M:%SZ"), "uninstall", name,
                   entry["source"], entry["sha"], entry["verdict"], rt.user, note=note)
@@ -970,7 +967,8 @@ def audit_report(scopes, rt: Runtime, project) -> dict:
                     host_managed.append({"scope": scope, "name": child.name, "path": str(child), "entries": entries})
                 elif (child.is_dir() or child.is_symlink()) and str(child) not in tracked:
                     problems.append({"kind": "untracked", "scope": scope, "name": child.name, "path": str(child)})
-        for name, entry in lock["skills"].items():
+        for key, entry in lock["skills"].items():
+            name = key.split(":", 1)[1]
             if not isinstance(entry.get("path"), str) or not isinstance(entry.get("tree_hash"), str):
                 raise LockError(f"lock entry {name!r} has no path or tree_hash")
             path = Path(entry["path"])

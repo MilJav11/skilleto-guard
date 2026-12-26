@@ -209,7 +209,7 @@ class InstallTest(GateTestCase):
         record = install("owner/repo", "clean", "project", result.token, self.runtime(), self.project)
         target = self.project / ".claude/skills/clean"
         self.assertEqual(tree_hash(target), result.tree_hash)
-        entry = load_lock(self.project / "skill-gate.lock.json")["skills"]["clean"]
+        entry = load_lock(self.project / "skill-gate.lock.json")["skills"]["claude-code:clean"]
         self.assertEqual(entry, record)
         expected = {"name": "clean", "skill_name": "clean", "source": "github.com/owner/repo", "sha": SHA, "skill_path": "skills/clean",
                     "tree_hash": result.tree_hash,
@@ -224,7 +224,7 @@ class InstallTest(GateTestCase):
         result = self.checked("clean")
         install("owner/repo", "clean", "user", result.token, self.runtime(), self.project)
         self.assertTrue((self.paths.home / ".claude/skills/clean/SKILL.md").is_file())
-        self.assertIn("clean", load_lock(self.paths.data / "skill-gate.lock.json")["skills"])
+        self.assertIn("claude-code:clean", load_lock(self.paths.data / "skill-gate.lock.json")["skills"])
 
     def test_wrong_token_refused(self):
         self.checked("clean")
@@ -307,7 +307,7 @@ class RepoPathGateTest(GateTestCase):
                         path="plugins/x/skills/clean")
         self.assertEqual(entry["skill_path"], "plugins/x/skills/clean")
         lock = load_lock(self.project / "skill-gate.lock.json")
-        self.assertEqual(lock["skills"]["clean"]["skill_path"], "plugins/x/skills/clean")
+        self.assertEqual(lock["skills"]["claude-code:clean"]["skill_path"], "plugins/x/skills/clean")
         self.assertTrue((self.project / ".claude/skills/clean/extra.md").exists())
 
     def test_install_token_of_one_path_does_not_install_the_other(self):
@@ -361,7 +361,7 @@ class OverrideInstallTest(GateTestCase):
         self.assertEqual(entry["verdict"], "BLOCK")
         self.assertEqual(entry["override"], {"reason": self.REASON, "user": "owner", "at": "2026-12-12T10:00:00Z",
                                              "rules": ["skillspector.AS1", "skillspector.E2"]})
-        self.assertEqual(load_lock(self.project / "skill-gate.lock.json")["skills"]["clean"], entry)
+        self.assertEqual(load_lock(self.project / "skill-gate.lock.json")["skills"]["claude-code:clean"], entry)
         ledger = (self.project / "skills-ledger.md").read_text(encoding="utf-8")
         self.assertIn(f"| install | clean | github.com/owner/repo@{SHA} | BLOCK | by owner | override: {self.REASON}\n",
                       ledger)
@@ -538,7 +538,7 @@ class UninstallAuditTest(GateTestCase):
         victim.mkdir()
         lock_file = self.project / "skill-gate.lock.json"
         lock = json.loads(lock_file.read_text())
-        lock["skills"]["clean"]["path"] = str(victim)
+        lock["skills"]["claude-code:clean"]["path"] = str(victim)
         lock_file.write_text(json.dumps(lock))
         with self.assertRaises(GateError):
             uninstall("clean", "project", self.runtime(), self.project)
@@ -551,7 +551,7 @@ class UninstallAuditTest(GateTestCase):
         elsewhere.mkdir()
         lock_file = self.project / "skill-gate.lock.json"
         lock = json.loads(lock_file.read_text())
-        lock["skills"]["clean"]["backup"] = str(elsewhere)
+        lock["skills"]["claude-code:clean"]["backup"] = str(elsewhere)
         lock_file.write_text(json.dumps(lock))
         uninstall("clean", "project", self.runtime(), self.project)
         self.assertFalse(target.exists())
@@ -791,7 +791,7 @@ class NameCollisionTest(GateTestCase):
         self.assertEqual(result.to_dict()["skill_name"], "vendor-tool")
         record = self.try_install()
         self.assertEqual(record["skill_name"], "vendor-tool")
-        self.assertEqual(load_lock(self.project / "skill-gate.lock.json")["skills"]["clean"]["skill_name"], "vendor-tool")
+        self.assertEqual(load_lock(self.project / "skill-gate.lock.json")["skills"]["claude-code:clean"]["skill_name"], "vendor-tool")
 
     def test_missing_frontmatter_name_is_recorded_as_none(self):
         source = materialize("clean", self.tmp / "published", "clean")
@@ -836,7 +836,7 @@ class AdoptTest(GateTestCase):
         digest = tree_hash(folder)
         record = self.adopt(folder)
         self.assertEqual(tree_hash(folder), digest, "adopt must not change the folder")
-        entry = load_lock(self.project / "skill-gate.lock.json")["skills"]["clean"]
+        entry = load_lock(self.project / "skill-gate.lock.json")["skills"]["claude-code:clean"]
         self.assertEqual(entry, record)
         self.assertEqual(entry["source"], f"local:{folder}")
         self.assertEqual((entry["sha"], entry["tree_hash"]), (digest, digest))
@@ -853,7 +853,7 @@ class AdoptTest(GateTestCase):
         folder = self.place(scope="user")
         record = self.adopt(folder)
         self.assertEqual(record["scope"], "user")
-        self.assertIn("clean", load_lock(self.paths.data / "skill-gate.lock.json")["skills"])
+        self.assertIn("claude-code:clean", load_lock(self.paths.data / "skill-gate.lock.json")["skills"])
         self.assertFalse((self.project / "skill-gate.lock.json").exists())
 
     def test_relative_path_is_taken_from_the_current_directory(self):
@@ -1086,7 +1086,7 @@ class UninstallAdoptedTest(GateTestCase):
         self.assertFalse(folder.exists())
         self.assertEqual(self.snapshot(backup), before)
         self.assertEqual(tree_hash(backup), digest)
-        self.assertNotIn("clean", self.lock()["skills"])
+        self.assertNotIn("claude-code:clean", self.lock()["skills"])
         last = self.ledger().strip().splitlines()[-1]
         self.assertEqual(last, f"- 2026-12-12T10:00:00Z | uninstall | clean | local:{folder}@{digest} | PASS | by owner"
                                f" | moved to {backup}")
@@ -1184,7 +1184,7 @@ class UninstallAdoptedTest(GateTestCase):
         shutil.rmtree(folder)
         result = uninstall("clean", "project", self.runtime(), self.project)
         self.assertIsNone(result["moved_to"])
-        self.assertNotIn("clean", self.lock()["skills"])
+        self.assertNotIn("claude-code:clean", self.lock()["skills"])
         self.assertTrue(self.ledger().strip().endswith("| folder was already missing"))
 
     def test_tampered_local_entry_path_is_still_refused(self):
@@ -1194,7 +1194,7 @@ class UninstallAdoptedTest(GateTestCase):
         (victim / "keep.txt").write_text("x")
         lock_file = self.project / "skill-gate.lock.json"
         lock = json.loads(lock_file.read_text())
-        lock["skills"]["clean"]["path"] = str(victim)
+        lock["skills"]["claude-code:clean"]["path"] = str(victim)
         lock_file.write_text(json.dumps(lock))
         with self.assertRaises(GateError):
             uninstall("clean", "project", self.runtime(), self.project)

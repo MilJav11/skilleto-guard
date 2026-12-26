@@ -491,7 +491,7 @@ class InstalledAndSelectTest(TempDirTest):
         codex = self.entry("one", host="codex", install_id="a" * 32,
                            path=str(self.project / ".agents/skills/one"))
         for entries in ({"codex:one": codex},
-                        {"codex:one": codex, "one": self.entry("one", host="claude-code", install_id="b" * 32)}):
+                        {"codex:one": codex, "claude-code:one": self.entry("one", host="claude-code", install_id="b" * 32)}):
             save_lock(self.paths.lock_file("project", self.project), {"version": 2, "skills": entries})
             self.assertEqual(installed_names(self.rt, self.project), {"one"})
             out = self.pick(config("owner/repo"), self.snap("owner/repo", []))

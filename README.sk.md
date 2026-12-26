@@ -203,6 +203,11 @@ akéhokoľvek shellu. Predvoleným cieľom `install` je `.claude/skills`. Experi
 [rozhranie pre projekty](docs/project-hosts.md) pridáva explicitné ciele pre Codex (`.agents/skills`)
 a Claude Code, samostatné záznamy a archiváciu pri odinštalovaní. Pred použitím v zdieľanom projekte
 si prečítajte poznámky ku kompatibilite súboru so záznamami inštalácií.
+
+**Formát v1 súboru `skill-gate.lock.json` je zastaraný.** Čítanie súbor nemení.
+Pri najbližšom úspešnom zápise použije Guard formát v2 s kľúčmi `claude-code:test`
+a `codex:test`. Najprv aktualizujte všetkých klientov, staršie vydania v2 neprečítajú.
+
 Dokumentácia ostatných hostiteľov (čítaná 2026-12-14) nepopisuje fungujúce „ask“ na úrovni hooku. Podrobnosti: [poznámky o schopnostiach
 hostiteľov](docs/G2-host-capabilities.md).
 

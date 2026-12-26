@@ -74,7 +74,9 @@ def default_runtime() -> Runtime:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="skill-gate",
-                                     description="Deterministic gate for installing agent skills.")
+                                     description="Deterministic gate for installing agent skills.",
+                                     epilog="Guard writes lock v2. Reading deprecated lock v1 is supported. "
+                                            "The next successful lock write upgrades it to v2.")
     sub = parser.add_subparsers(dest="command", required=True, metavar="command")
 
     p = sub.add_parser("check", help="check a skill source without installing it")

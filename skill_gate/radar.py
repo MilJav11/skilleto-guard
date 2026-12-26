@@ -371,7 +371,7 @@ def installed_names(rt, project) -> set[str]:
     for scope in ("project", "user"):
         lock = load_lock(rt.paths.lock_file(scope, project_path))
         for key, entry in lock["skills"].items():
-            names.add((entry["name"] if "host" in entry else key).lower())
+            names.add(key.split(":", 1)[1].lower())
             skill_name = entry.get("skill_name")
             if isinstance(skill_name, str) and skill_name:
                 names.add(skill_name.lower())
@@ -405,7 +405,7 @@ def select(config: RadarConfig, discovery: Discovery, rt, project, seen: dict) -
             lock = load_lock(rt.paths.lock_file(scope, project_path))
             for key in sorted(lock["skills"]):
                 entry = lock["skills"][key]
-                name = entry["name"] if "host" in entry else key
+                name = key.split(":", 1)[1]
                 source = entry.get("source")
                 if not isinstance(source, str) or source.lower() != expected_source:
                     continue

@@ -8,7 +8,7 @@ from skilleto_sdk.state import safe, snapshot
 
 from .gate import SDK_SCANNER as SCANNER, findings_digest, lock_digest, make_token
 from .model import CATEGORIES, SEVERITIES, GateError
-from .state import HOSTS, host_key, validate_lock
+from .state import HOSTS, LOCK_VERSION, host_key, validate_lock
 
 CODES = {"PASS": 0, "REVIEW": 10, "BLOCK": 20}
 
@@ -18,7 +18,7 @@ class SkillGuard:
 
     id = "skill_guard"
     installer = "skill-gate"
-    version = "0.1.3+skilleto.2"
+    version = "0.1.3+skilleto.3"
     api_version = 1
     project_protocol = 2
     recoveries = ("backup", "atomic")
@@ -40,7 +40,7 @@ class SkillGuard:
         filename, _ = self.lock(request)
         path = safe(request.project / filename)
         safe(request.project / "skills-ledger.md")
-        lock = read_object(path, {"version": 1, "skills": {}})
+        lock = read_object(path, {"version": LOCK_VERSION, "skills": {}})
         try:
             return validate_lock(lock, path)["skills"]
         except GateError as exc:

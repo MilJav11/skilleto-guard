@@ -25,14 +25,15 @@ else:
 
 _SCOPES = ("project", "user")
 HOSTS = {"codex": ".agents", "claude-code": ".claude"}
+LOCK_VERSION = 2  # v1 is deprecated and accepted on input only.
 
 
 def host_key(host, name):
-    """Keep the original Claude key. Colon cannot occur in a valid skill name."""
+    """Canonical v2 key. Colon cannot occur in a valid skill name."""
     validate_skill_name(name)
     if host not in HOSTS:
         raise GateError("unknown host")
-    return name if host == "claude-code" else f"{host}:{name}"
+    return f"{host}:{name}"
 
 
 _SHA = re.compile(r"[0-9a-f]{40}")
@@ -183,46 +184,61 @@ def exclusive(cache: Path, wait: float = LOCK_WAIT, *, project_write=False):
         _IN_PROCESS.release()
 
 
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise LockError("duplicate JSON field in skill-gate lock")
+    return fields
+
+
 def load_lock(path: Path) -> dict:
     try:
         text = Path(path).read_text(encoding="utf-8")
     except FileNotFoundError:
-        return {"version": 1, "skills": {}}
+        return {"version": LOCK_VERSION, "skills": {}}
     except OSError as exc:
         raise LockError(f"cannot read lock file {path}: {exc}") from exc
     try:
-        lock = json.loads(text)
+        lock = json.loads(text, object_pairs_hook=_unique_fields)
     except json.JSONDecodeError as exc:
         raise LockError(f"invalid JSON in lock file {path}: {exc}") from exc
     return validate_lock(lock, path)
 
 
 def validate_lock(lock: dict, path: Path) -> dict:
+    """Normalize deprecated v1 and early v2 keys in memory. Never change entry ownership."""
     if (not isinstance(lock, dict)
             or set(lock) != {"version", "skills"}
-            or type(lock["version"]) is not int or lock["version"] not in (1, 2)
+            or type(lock["version"]) is not int or lock["version"] not in (1, LOCK_VERSION)
             or not isinstance(lock["skills"], dict)
             or any(not isinstance(value, dict) for value in lock["skills"].values())):
         raise LockError(f"unexpected lock file shape in {path}")
-    managed = False
+    entries = {}
     for key, entry in lock["skills"].items():
-        if "host" not in entry and "install_id" not in entry:
-            continue
-        managed = True
-        host, name = entry.get("host"), entry.get("name")
-        if (not isinstance(host, str) or host not in HOSTS or not isinstance(name, str)
-                or key != host_key(host, name) or entry.get("scope") != "project"):
+        # A legacy CLI entry is always Claude. Adding a prefix never grants SDK ownership.
+        host = entry.get("host", "claude-code")
+        name = entry.get("name", key.partition(":")[2] if ":" in key else key)
+        try:
+            canonical = host_key(host, name)
+        except (GateError, TypeError) as exc:
+            raise LockError(f"invalid lock key {key!r} in {path}") from exc
+        if key != canonical and not (host == "claude-code" and key == name):
+            raise LockError(f"lock key {key!r} disagrees with its entry in {path}")
+        if canonical in entries:
+            raise LockError(f"ambiguous lock keys for {canonical} in {path}")
+        if "host" in entry and ("name" not in entry or entry.get("scope") != "project"):
             raise LockError(f"invalid managed entry in {path}")
-        if "install_id" in entry and (lock["version"] != 2 or not isinstance(entry["install_id"], str)
+        if "install_id" in entry and ("host" not in entry or lock["version"] != LOCK_VERSION
+                                      or not isinstance(entry["install_id"], str)
                                       or not re.fullmatch("[0-9a-f]{32}", entry["install_id"])):
             raise LockError(f"invalid install ID in {path}")
-    if lock["version"] == 2 and not managed:
-        raise LockError(f"version 2 requires a managed entry in {path}")
-    return lock
+        entries[canonical] = entry
+    return {"version": LOCK_VERSION, "skills": entries}
 
 
 def save_lock(path: Path, lock: dict) -> None:
     path = Path(path)
+    lock = validate_lock(lock, path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_name = None
     try:
