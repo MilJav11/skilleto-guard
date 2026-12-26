@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import threading
@@ -18,7 +18,24 @@ from typing import Mapping
 
 from .model import GateError, LockError, validate_skill_name
 
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
 _SCOPES = ("project", "user")
+HOSTS = {"codex": ".agents", "claude-code": ".claude"}
+LOCK_VERSION = 2  # v1 is deprecated and accepted on input only.
+
+
+def host_key(host, name):
+    """Canonical v2 key. Colon cannot occur in a valid skill name."""
+    validate_skill_name(name)
+    if host not in HOSTS:
+        raise GateError("unknown host")
+    return f"{host}:{name}"
+
+
 _SHA = re.compile(r"[0-9a-f]{40}")
 
 
@@ -31,7 +48,7 @@ class Paths:
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> "Paths":
-        home = env.get("HOME") or ""
+        home = env.get("HOME") or (env.get("USERPROFILE") if os.name == "nt" else "")
         if not home:
             raise GateError("HOME is not set")
         home_path = Path(home)
@@ -58,11 +75,13 @@ class Paths:
             raise GateError(f"invalid scope: {scope!r} (expected 'project' or 'user')")
         return scope
 
-    def skill_dir(self, scope: str, name: str, project: Path) -> Path:
+    def skill_dir(self, scope: str, name: str, project: Path, host: str = "claude-code") -> Path:
         self._check_scope(scope)
         validate_skill_name(name)
+        if host not in HOSTS or (host != "claude-code" and scope != "project"):
+            raise GateError("unsupported host or scope")
         base = project if scope == "project" else self.home
-        return base / ".claude" / "skills" / name
+        return base / HOSTS[host] / "skills" / name
 
     def skill_roots(self, scope: str, project: Path) -> list[Path]:
         self._check_scope(scope)
@@ -98,7 +117,7 @@ def holds_lock(cache: Path) -> bool:
 
 
 @contextmanager
-def exclusive(cache: Path, wait: float = LOCK_WAIT):
+def exclusive(cache: Path, wait: float = LOCK_WAIT, *, project_write=False):
     """One check, install, adopt, try or uninstall at a time per cache folder (flock on `<cache>/gate.lock`).
 
     Two runs share the quarantine, scan and lock files: a second `check` could empty the folder the first one was reading,
@@ -109,14 +128,20 @@ def exclusive(cache: Path, wait: float = LOCK_WAIT):
     if not _IN_PROCESS.acquire(timeout=wait):
         raise GateError("another skill-gate run is still working; try again later")
     try:
-        path = Path(cache) / "gate.lock"
+        path = Path(cache) / (".skill-gate.write.lock" if project_write else "gate.lock")
         if str(path) in _HELD:
+            if project_write:
+                raise GateError("another project write is active")
             yield
             return
         def open_lock() -> int:
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                return os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+                if (path.is_symlink() or path.resolve() != path.parent.resolve() / path.name
+                        or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1))):
+                    raise GateError(f"refusing redirected lock: {path}")
+                return os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+                               | getattr(os, "O_CLOEXEC", 0), 0o600)
             except OSError as error:
                 raise GateError(f"cannot open {path}: {error}") from None
 
@@ -124,7 +149,16 @@ def exclusive(cache: Path, wait: float = LOCK_WAIT):
         try:
             while True:
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    info = os.fstat(fd)
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        raise GateError(f"unsafe lock file: {path}")
+                    if os.name == "nt":
+                        try:
+                            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        except PermissionError as exc:
+                            raise BlockingIOError from exc
+                    else:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     if _same_file(fd, path):
                         break
                     new = open_lock()  # the file was replaced while we waited: our lock would exclude nobody
@@ -150,28 +184,61 @@ def exclusive(cache: Path, wait: float = LOCK_WAIT):
         _IN_PROCESS.release()
 
 
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise LockError("duplicate JSON field in skill-gate lock")
+    return fields
+
+
 def load_lock(path: Path) -> dict:
     try:
         text = Path(path).read_text(encoding="utf-8")
     except FileNotFoundError:
-        return {"version": 1, "skills": {}}
+        return {"version": LOCK_VERSION, "skills": {}}
     except OSError as exc:
         raise LockError(f"cannot read lock file {path}: {exc}") from exc
     try:
-        lock = json.loads(text)
+        lock = json.loads(text, object_pairs_hook=_unique_fields)
     except json.JSONDecodeError as exc:
         raise LockError(f"invalid JSON in lock file {path}: {exc}") from exc
+    return validate_lock(lock, path)
+
+
+def validate_lock(lock: dict, path: Path) -> dict:
+    """Normalize deprecated v1 and early v2 keys in memory. Never change entry ownership."""
     if (not isinstance(lock, dict)
             or set(lock) != {"version", "skills"}
-            or lock["version"] is True or not isinstance(lock["version"], int) or lock["version"] != 1
+            or type(lock["version"]) is not int or lock["version"] not in (1, LOCK_VERSION)
             or not isinstance(lock["skills"], dict)
             or any(not isinstance(value, dict) for value in lock["skills"].values())):
         raise LockError(f"unexpected lock file shape in {path}")
-    return lock
+    entries = {}
+    for key, entry in lock["skills"].items():
+        # A legacy CLI entry is always Claude. Adding a prefix never grants SDK ownership.
+        host = entry.get("host", "claude-code")
+        name = entry.get("name", key.partition(":")[2] if ":" in key else key)
+        try:
+            canonical = host_key(host, name)
+        except (GateError, TypeError) as exc:
+            raise LockError(f"invalid lock key {key!r} in {path}") from exc
+        if key != canonical and not (host == "claude-code" and key == name):
+            raise LockError(f"lock key {key!r} disagrees with its entry in {path}")
+        if canonical in entries:
+            raise LockError(f"ambiguous lock keys for {canonical} in {path}")
+        if "host" in entry and ("name" not in entry or entry.get("scope") != "project"):
+            raise LockError(f"invalid managed entry in {path}")
+        if "install_id" in entry and ("host" not in entry or lock["version"] != LOCK_VERSION
+                                      or not isinstance(entry["install_id"], str)
+                                      or not re.fullmatch("[0-9a-f]{32}", entry["install_id"])):
+            raise LockError(f"invalid install ID in {path}")
+        entries[canonical] = entry
+    return {"version": LOCK_VERSION, "skills": entries}
 
 
 def save_lock(path: Path, lock: dict) -> None:
     path = Path(path)
+    lock = validate_lock(lock, path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_name = None
     try:
@@ -197,12 +264,15 @@ def append_ledger(path: Path, when: str, action: str, name: str, source: str,
     line = f"- {when} | {action} | {name} | {source}@{sha} | {verdict} | by {user}"
     if note:
         line += f" | {note}"
-    if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("w", encoding="utf-8") as fh:
-            fh.write("# skill-gate ledger\n\n")
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(line + "\n")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as fh:
+        if fh.tell() == 0:
+            line = "# skill-gate ledger\n\n" + line
+        else:
+            fh.seek(-1, os.SEEK_END)
+            if fh.read(1) != b"\n":
+                line = "\n" + line
+        fh.write((line + "\n").encode("utf-8"))
 
 
 def make_backup(path: Path, backups: Path, name: str, stamp: str) -> Path:

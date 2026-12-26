@@ -198,7 +198,15 @@ into a new throwaway project, `/tmp/skill-try-<random>/`, with its own lock, led
 
 **Claude Code** is the only host with enforcement (hooks and permission rules, `skill-gate enable claude-code`). The skill text is
 meant for Codex CLI, Gemini CLI and OpenCode too, but there is no enforcement for them yet. `check`, `list` and `audit` work from
-any shell, but in v0.1 `install` writes only into `.claude/skills`; Codex and Gemini CLI read `.agents/skills`, OpenCode both.
+any shell. The default `install` target is `.claude/skills`. The experimental
+[project host interface](docs/project-hosts.md) adds explicit Codex (`.agents/skills`)
+and Claude Code targets with separate records and archival removal. Read the
+lock compatibility notes before using it in a shared checkout.
+
+**Lock v1 is deprecated.** Reading v1 leaves the file untouched. The next
+successful lock write uses v2 keys such as `claude-code:test` and `codex:test`.
+Upgrade all writers first because older releases cannot read v2.
+
 Their documentation (read 2026-12-14) describes no working hook-level "ask". Details: [host capability
 notes](docs/G2-host-capabilities.md).
 

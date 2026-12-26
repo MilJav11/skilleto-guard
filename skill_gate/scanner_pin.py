@@ -19,7 +19,8 @@ import json
 import re
 import shutil
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 VERSION_LINE = re.compile(r"SkillSpector v(\d+\.\d+\.\d+)")
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -69,10 +70,10 @@ def _from_clone(url: str) -> tuple[str | None, str | None]:
     parsed = urlparse(url)
     if parsed.scheme != "file" or parsed.netloc not in ("", "localhost"):
         return None, None
-    git_dir = Path(unquote(parsed.path)) / ".git"
+    git_dir = Path(url2pathname(parsed.path)) / ".git"
     head = _read(git_dir / "HEAD").strip()
     commit = head if SHA.fullmatch(head) else None  # a branch ref (not detached) is not a pin
-    origin = _ORIGIN.search(_read(git_dir / "config"))
+    origin = _ORIGIN.search(_read(git_dir / "config").replace("\r\n", "\n"))
     urls = _URL.findall(origin.group(1)) if origin else []
     repository = normalize_repository(urls[0]) if len(urls) == 1 else None
     return commit, repository
@@ -93,6 +94,8 @@ def identify(command: str, which=shutil.which) -> dict:
             identity["problem"] = "the executable is not inside a Python virtual environment"
             return identity
         metas = sorted(venv.glob("lib/python3*/site-packages/skillspector-*.dist-info/direct_url.json"))
+        if executable.parent.name.lower() == "scripts":
+            metas += sorted(venv.glob("Lib/site-packages/skillspector-*.dist-info/direct_url.json"))
         if len(metas) != 1:
             identity["problem"] = f"expected one skillspector direct_url.json in the venv, found {len(metas)}"
             return identity

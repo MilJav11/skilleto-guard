@@ -8,17 +8,20 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import json
 import os
 import re
 import shlex
 import shutil
 import stat
 import tempfile
+import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
+from uuid import uuid4
 
 from .claude_settings import enable as settings_enable
 from .frontmatter import parse_frontmatter
@@ -28,7 +31,7 @@ from . import scanner_pin
 from .rules import scan_rules
 from .scanners import run_skillspector
 from .source import fetch_skill, parse_source, resolve_sha
-from .state import append_ledger, exclusive, holds_lock, load_lock, make_backup, save_lock
+from .state import HOSTS, append_ledger, exclusive, holds_lock, host_key, load_lock, make_backup, save_lock
 from .structure import check_structure
 from .treehash import tree_hash
 from .try_project import TRY_BASE, check_try_target, discard_try_project, make_try_project
@@ -37,6 +40,9 @@ from .unicode_check import hidden_text_problem
 
 # G4f owner decision 5: the launcher the trial project's hooks call (same file as cli.LAUNCHER_PATH).
 TRY_LAUNCHER = Path(__file__).resolve().parent.parent / "bin" / "skill-gate"
+
+# The v1 SDK adapter accepts only this reviewed scanner, including on install's recheck.
+SDK_SCANNER = {"name": "skillspector", "version": "2.13.9", "commit": "9af01233e8f77a83c230829787e243e56d5c24e7"}
 
 
 class InstallRefused(GateError):
@@ -99,11 +105,38 @@ class CheckResult:
             "reasons": list(self.verdict.reasons),
             "groups": self.verdict.to_dict()["groups"],
             "findings": [f.to_dict() for f in self.findings],
+            "findings_digest": findings_digest([f.to_dict() for f in self.findings]),
             "files": list(self.files),
             "urls": list(self.urls),
             "quarantine": str(self.quarantine),
             "scanners": list(self.scanners),
         }
+
+
+def findings_digest(findings):
+    """Bind all finding fields without depending on scan output order."""
+    records = sorted(json.dumps(f, sort_keys=True, separators=(",", ":")) for f in findings)
+    return hashlib.sha256("\n".join(records).encode()).hexdigest()
+
+
+def _project_writer(scope, project):
+    if scope == "project":
+        return exclusive(Path(project).resolve(), wait=0, project_write=True)
+    return nullcontext()
+
+
+def _rename_checked(source, destination, verify):
+    """Windows can briefly deny a rename after a scanner closes the tree."""
+    for delay in (0, 0.02, 0.05, 0.1, 0.2):
+        if delay:
+            time.sleep(delay)
+        verify()
+        try:
+            source.rename(destination)
+            return
+        except PermissionError as exc:
+            if os.name != "nt" or exc.winerror not in (5, 32, 33) or delay == 0.2:
+                raise
 
 
 def _serialized(operation):
@@ -140,10 +173,13 @@ def _contained_dir(path: Path, base: Path) -> Path:
     (or rmtree) inside a real skill folder.
     """
     relative = path.relative_to(base)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.parent.resolve() != base.resolve() / relative.parent:
+    canonical = base.resolve() / relative
+    if path.parent.resolve() != canonical.parent:
         raise GateError(f"refusing to use {path}: a symlink below {base} redirects it")
-    return path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.parent.resolve() != canonical.parent:
+        raise GateError(f"refusing to use {path}: a symlink below {base} redirects it")
+    return canonical
 
 
 def _make_folders_writable(path: Path) -> None:
@@ -162,6 +198,8 @@ def _make_folders_writable(path: Path) -> None:
 
 
 def _clear(path: Path) -> None:
+    if path.is_junction():
+        raise GateError(f"refusing a redirected workspace at {path}")
     if path.is_symlink() or path.is_file():
         path.unlink()
     elif path.exists():
@@ -174,7 +212,9 @@ def _own_folder(final: Path, rt: Runtime) -> Iterator[Path]:
     """A folder that only this run knows, moved to `final` when the checks are done. Two runs can overlap when someone deletes the
     lock file: the older one may then empty `final`, but never the files the newer one is judging. `final` is only for
     reading and copying; install compares the tree hash of its copy with the checked one."""
-    _clear(_contained_dir(final, rt.paths.cache))
+    # Pass a physical cache root to the scanner. Linked descendants remain forbidden.
+    final = _contained_dir(final, rt.paths.cache)
+    _clear(final)
     with tempfile.TemporaryDirectory(dir=final.parent, prefix="run-", ignore_cleanup_errors=True) as work:
         folder = Path(work) / final.name
         yield folder
@@ -182,7 +222,12 @@ def _own_folder(final: Path, rt: Runtime) -> Iterator[Path]:
             try:
                 _clear(final)
                 folder.chmod(stat.S_IMODE(folder.stat().st_mode) | stat.S_IRWXU)  # a read-only folder cannot be moved
-                folder.rename(final)
+                def verify_workspace():
+                    if (final.parent.resolve() != final.parent or os.path.lexists(final)
+                            or folder.resolve() != folder or not holds_lock(rt.paths.cache)):
+                        raise GateError("cache changed during check")
+
+                _rename_checked(folder, final, verify_workspace)
             except OSError as error:
                 raise GateError(f"cannot replace {final}: {error}; run the command again") from None
 
@@ -194,14 +239,19 @@ def _no_links(rt: Runtime, scope: str, target: Path, project_path: Path, files: 
     copy, and uninstall rmtree, outside the folder the gate computed. A linked ledger would append elsewhere.
     """
     base = project_path if scope == "project" else rt.paths.home
+    resolved_base = base.resolve()
     current = base
     for part in target.relative_to(base).parts:
         current = current / part
-        if current.is_symlink():
+        if (current.is_symlink() or current.is_junction()
+                or current.resolve() != resolved_base / current.relative_to(base)):
             raise GateError(f"refusing to use {target}: {current} is a symlink")
+    data = project_path if scope == "project" else rt.paths.data
     for path in files:
-        if path.is_symlink():
-            raise GateError(f"refusing to use {path}: it is a symlink")
+        if (path.parent != data or path.is_symlink() or path.is_junction()
+                or path.resolve() != data.resolve() / path.name
+                or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1))):
+            raise GateError(f"refusing to use {path}: symlink or unsafe state file")
 
 
 def _read_frontmatter_name(folder: Path) -> str | None:
@@ -210,13 +260,18 @@ def _read_frontmatter_name(folder: Path) -> str | None:
     A symlinked folder or SKILL.md is never followed; anything unreadable or malformed is None.
     """
     folder = Path(folder)
-    if os.path.islink(folder) or not folder.is_dir():
+    if os.path.islink(folder) or folder.is_junction() or not folder.is_dir():
         return None
     fd = None
     try:
-        fd = os.open(folder / "SKILL.md", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        path = folder / "SKILL.md"
+        before = path.lstat()
+        if not stat.S_ISREG(before.st_mode):
+            return None
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
+        if not os.path.samestat(info, before) or not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
             return None
         data = os.read(fd, 65537)
     except OSError:
@@ -239,7 +294,8 @@ def _same_name_key(name: str) -> str:
     return re.sub(r"[ ._-]+", "-", name).strip("-").lower()
 
 
-def _name_collision(rt: Runtime, scope: str, name: str, skill_name: str | None, target: Path, project_path: Path) -> str | None:
+def _name_collision(rt: Runtime, scope: str, name: str, skill_name: str | None, target: Path, project_path: Path,
+                    sibling: Path | None = None) -> str | None:
     """Refuse when the new skill's names clash with another skill's names in either scope (G4e E3).
 
     "Other skills" are the lock entries and every folder in the skill roots of both scopes, except the
@@ -261,8 +317,10 @@ def _name_collision(rt: Runtime, scope: str, name: str, skill_name: str | None, 
             path = entry.get("path")
             if isinstance(path, str) and path == target_str:
                 continue
+            if sibling and scope_i == "project" and path == str(sibling):
+                continue
             entry_skill_name = entry.get("skill_name")
-            names = {_same_name_key(key)}
+            names = {_same_name_key(key.split(":", 1)[1])}
             label = repr(key)
             if isinstance(path, str):
                 names.add(_same_name_key(Path(path).name))
@@ -275,7 +333,7 @@ def _name_collision(rt: Runtime, scope: str, name: str, skill_name: str | None, 
             if not root.is_dir():
                 continue
             for child in sorted(root.iterdir()):
-                if str(child) == target_str:
+                if str(child) == target_str or child == sibling:
                     continue
                 fm_name = _read_frontmatter_name(child)
                 names = {_same_name_key(child.name)}
@@ -395,9 +453,22 @@ def check(source_text: str, name: str, rt: Runtime, path: str | None = None) -> 
 
 @_serialized
 def install(source_text: str, name: str, scope: str, token: str, rt: Runtime, project, accept_review: bool = False,
-            path: str | None = None, override: str | None = None) -> dict:
+            path: str | None = None, override: str | None = None, *, host=None, expected_verdict=None, install_id=None,
+            expected_findings=None) -> dict:
+    if install_id is not None and (not host or not re.fullmatch("[0-9a-f]{32}", install_id)):
+        raise InstallRefused("invalid host install ID")
+    if host is not None and (host not in HOSTS or scope != "project" or override is not None):
+        raise InstallRefused("explicit host requires project scope without override")
     reason = validate_override_reason(override) if override is not None else None
     result = check(source_text, name, rt, path=path)
+    if expected_verdict is not None and result.verdict.verdict != expected_verdict:
+        raise InstallRefused("verdict changed since approval")
+    if host and expected_findings != findings_digest([f.to_dict() for f in result.findings]):
+        raise InstallRefused("findings changed since approval")
+    if host and (not expected_verdict or result.scanners != [SDK_SCANNER] or any(
+            f.severity in {"CRITICAL", "HIGH"} or f.category in {"scanner_partial", "scanner_error"}
+            for f in result.findings)):
+        raise InstallRefused("explicit host requires an approved verdict and complete scan")
     if result.token != token:
         raise InstallRefused(f"token does not match the checked content of {name!r}; run check again")
     if reason is not None:
@@ -413,31 +484,77 @@ def install(source_text: str, name: str, scope: str, token: str, rt: Runtime, pr
         if result.verdict.verdict == "REVIEW" and not accept_review:
             raise InstallRefused(f"{name!r} needs review; pass --accept-review to install it")
 
-    return _install_checked(result, scope, rt, project, accept_review, reason)
+    with _project_writer(scope, project):
+        return _install_checked(result, scope, rt, project, accept_review, reason, host, install_id)
+
+
+def _record_managed(ledger, rt, action, entry, operation, result, detail=""):
+    """The directory and lock are already committed. Preserve that fact on ledger failure."""
+    try:
+        note = f"{entry['host']} {operation} {detail}".strip()
+        append_ledger(ledger, rt.now().strftime("%Y-%m-%dT%H:%M:%SZ"), action, entry["name"],
+                      entry["source"], entry["sha"], entry["verdict"], rt.user, note=note)
+    except (OSError, GateError, UnicodeError):
+        return {**result, "warnings": ["ledger_write_failed"]}
+    return result
 
 
 def _install_checked(result: CheckResult, scope: str, rt: Runtime, project, accept_review: bool,
-                     reason: str | None) -> dict:
+                     reason: str | None, host=None, install_id=None) -> dict:
     """Install an already checked and accepted result into `project` (shared by install and try)."""
     _check_ledger_user(rt)
     name = result.name
     project_path = Path(project).resolve()
-    target = rt.paths.skill_dir(scope, name, project_path)
+    target = rt.paths.skill_dir(scope, name, project_path, host or "claude-code")
+    key = host_key(host or "claude-code", name)
     lock_path = rt.paths.lock_file(scope, project_path)
     ledger_path = rt.paths.ledger_file(scope, project_path)
     _no_links(rt, scope, target, project_path, (lock_path, ledger_path))
-    collision = _name_collision(rt, scope, name, result.skill_name, target, project_path)
+    lock = load_lock(lock_path)
+    previous = {**lock, "skills": dict(lock["skills"])}
+    sibling = None
+    if host is not None:
+        if (project_path == rt.paths.home.resolve() or target.exists() or key in lock["skills"]
+                or any(item.get("path") == str(target) for item in lock["skills"].values())):
+            raise InstallRefused("explicit host requires a fresh project target")
+        # Allow one independently tracked identical copy on the other host.
+        for other in HOSTS.keys() - {host}:
+            peer = rt.paths.skill_dir(scope, name, project_path, other)
+            _no_links(rt, scope, peer, project_path, ())
+            record = lock["skills"].get(host_key(other, name))
+            if record is None:
+                continue
+            match = {"source": result.source, "sha": result.sha, "skill_path": result.skill_path,
+                     "tree_hash": result.tree_hash, "path": str(peer), "host": other, "scope": scope, "name": name}
+            if "host" not in record:
+                raise InstallRefused("legacy peer needs a separate migration before a second install")
+            if not all(record.get(k) == v for k, v in match.items()):
+                raise InstallRefused("other host has a different pin or lock entry")
+            if not peer.is_dir() or tree_hash(peer) != result.tree_hash:
+                raise InstallRefused("other host copy is missing or modified")
+            sibling = peer
+    elif lock["skills"].get(key, {}).get("host"):
+        raise InstallRefused("a host-managed entry cannot be replaced by a legacy install")
+    collision = _name_collision(rt, scope, name, result.skill_name, target, project_path, sibling)
     if collision is not None:
         raise InstallRefused(collision)
-    lock = load_lock(lock_path)
-
     stamp = rt.now().strftime("%Y%m%dT%H%M%SZ")
     backup = None
     if target.exists():
+        if host is not None:
+            raise InstallRefused("target changed before installation")
         _contained_dir(rt.paths.backups / f"{name}-{stamp}", rt.paths.cache)
         backup = make_backup(target, rt.paths.backups, name, stamp)
 
     def rollback() -> None:
+        if host:
+            # The directory may have acquired user files since promotion. Never delete it.
+            _no_links(rt, scope, target, project_path, (lock_path, ledger_path))
+            if not os.path.samestat(promoted_stat, target.stat()) or load_lock(lock_path) != previous:
+                raise GateError(f"project changed, inspect {target} and {lock_path}")
+            saved = Path(tempfile.mkdtemp(dir=target.parent.parent, prefix=".gate-recovery-")) / name
+            target.rename(saved)
+            raise GateError(f"installation rolled back, inspect the preserved tree at {saved}")
         if target.is_symlink():
             target.unlink()
         elif target.exists():
@@ -445,12 +562,33 @@ def _install_checked(result: CheckResult, scope: str, rt: Runtime, project, acce
         if backup is not None:
             shutil.move(str(backup), str(target))
 
+    promoted = False
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(result.quarantine, target, symlinks=True)
+        if host:
+            with tempfile.TemporaryDirectory(dir=target.parent.parent, prefix=".gate-") as work:
+                staged = Path(work) / name
+                shutil.copytree(result.quarantine, staged, symlinks=True)
+                promoted_stat = staged.stat()
+
+                def verify_promotion():
+                    _no_links(rt, scope, target, project_path, (lock_path, ledger_path))
+                    if sibling:
+                        _no_links(rt, scope, sibling, project_path, ())
+                        if not sibling.is_dir() or tree_hash(sibling) != result.tree_hash:
+                            raise InstallRefused("other host changed during staging")
+                    if (not os.path.samestat(promoted_stat, staged.stat()) or tree_hash(staged) != result.tree_hash
+                            or os.path.lexists(target) or load_lock(lock_path) != previous):
+                        raise InstallRefused("project or staged content changed before installation")
+
+                _rename_checked(staged, target, verify_promotion)
+                promoted = True
+        else:
+            shutil.copytree(result.quarantine, target, symlinks=True)
     except BaseException:
         # Review fix (Claude): a failed copy must not leave a half-installed skill behind.
-        rollback()
+        if not host or promoted:
+            rollback()
         raise
     if tree_hash(target) != result.tree_hash:
         rollback()
@@ -475,10 +613,17 @@ def _install_checked(result: CheckResult, scope: str, rt: Runtime, project, acce
     if reason is not None:
         entry["override"] = {"reason": reason, "user": rt.user, "at": installed_at,
                              "rules": sorted({f.rule for f in result.verdict.blocking})}
-    lock["skills"][name] = entry
+    if host:
+        entry["host"] = host
+        entry["install_id"] = install_id or uuid4().hex
+    lock["skills"][key] = entry
     try:
+        if host and load_lock(lock_path) != previous:
+            raise GateError("project lock changed before commit")
         save_lock(lock_path, lock)
     except BaseException as error:
+        if host and load_lock(lock_path) != previous:
+            raise  # replacement may already have succeeded
         rollback()  # never a skill without its lock entry
         if not isinstance(error, OSError):
             raise
@@ -487,6 +632,8 @@ def _install_checked(result: CheckResult, scope: str, rt: Runtime, project, acce
         note = f"override: {reason}"
     else:
         note = "accept-review" if accept_review else ""
+    if host:
+        return _record_managed(ledger_path, rt, "install", entry, entry["install_id"], entry, note)
     append_ledger(ledger_path, installed_at, "install", name, result.source, result.sha,
                   result.verdict.verdict, rt.user, note=note)
     return entry
@@ -565,7 +712,7 @@ def adopt(path_text: str, rt: Runtime, project, token: str | None = None, accept
     if target.is_symlink() or not target.is_dir():
         raise GateError(f"{target} is not a folder")
     lock = load_lock(lock_path)
-    if name in lock["skills"]:
+    if host_key("claude-code", name) in lock["skills"]:
         raise GateError(f"{name!r} is already in the {scope} lock; refusing to adopt it again")
 
     digest = tree_hash(target)
@@ -624,8 +771,11 @@ def adopt(path_text: str, rt: Runtime, project, token: str | None = None, accept
     if reason is not None:
         entry["override"] = {"reason": reason, "user": rt.user, "at": installed_at,
                              "rules": sorted({f.rule for f in verdict.blocking})}
-    lock["skills"][name] = entry
-    save_lock(lock_path, lock)
+    with _project_writer(scope, project_path):
+        if load_lock(lock_path) != lock:
+            raise GateError("project lock changed before adoption")
+        lock["skills"][host_key("claude-code", name)] = entry
+        save_lock(lock_path, lock)
     if reason is not None:
         note = f"override: {reason}"
     else:
@@ -634,15 +784,87 @@ def adopt(path_text: str, rt: Runtime, project, token: str | None = None, accept
     return entry
 
 
+def lock_digest(entry):
+    return hashlib.sha256(json.dumps(entry, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _archive_project(rt, project, name, host, target, lock_path, ledger_path, lock,
+                     expected_tree, expected_lock, archive_id, recovery, forget_missing):
+    """Keep the original directory, including local edits. Never delete or overwrite a backup."""
+    key = host_key(host, name)
+    entry = lock["skills"][key]
+    if (entry.get("scope") != "project" or entry.get("name") != name or entry.get("host") != host
+            or entry.get("backup", True) is not None or entry["source"].startswith("local:")
+            or "override" in entry or lock_digest(entry) != expected_lock
+            or not re.fullmatch("[0-9a-f]{32}", archive_id or "")):
+        raise GateError("project ownership, recovery plan or approved tree changed")
+
+    def commit_removal():
+        remaining = {k: v for k, v in lock["skills"].items() if k != key}
+        if load_lock(lock_path) != lock:
+            raise GateError("project lock changed before removal")
+        save_lock(lock_path, {**lock, "skills": remaining})
+
+    result = {"name": name, "scope": "project", "host": host, "restored_backup": False}
+    if forget_missing:
+        if (recovery is not None or expected_tree is not None or load_lock(lock_path) != lock
+                or os.path.lexists(target)):
+            raise GateError("forget requires an absent target and an unchanged lock")
+        commit_removal()
+        return _record_managed(ledger_path, rt, "forget", entry, archive_id, {**result, "forgotten": True})
+
+    if recovery not in ("atomic", "backup") or not target.is_dir() or tree_hash(target) != expected_tree:
+        raise GateError("project recovery plan or approved tree changed")
+    backup = project / ".skilleto" / "backups" / f"{archive_id}-{name}"
+    _no_links(rt, "project", backup, project, ())
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    if recovery == "backup":
+        # Complete temporary file cleanup before the first irreversible state change.
+        with tempfile.TemporaryDirectory(dir=backup.parent) as work:
+            copy = Path(work) / name
+            shutil.copytree(target, copy, symlinks=True)
+            if tree_hash(copy) != expected_tree:
+                raise GateError("backup verification failed")
+    def verify_removal():
+        _no_links(rt, "project", target, project, (lock_path, ledger_path))
+        _no_links(rt, "project", backup, project, ())
+        if os.path.lexists(backup) or tree_hash(target) != expected_tree or load_lock(lock_path) != lock:
+            raise GateError("project changed during removal")
+
+    _rename_checked(target, backup, verify_removal)
+    try:
+        if tree_hash(backup) != expected_tree:
+            raise GateError("moved tree changed")
+        commit_removal()
+    except BaseException:
+        if not os.path.lexists(target) and load_lock(lock_path) == lock:
+            _no_links(rt, "project", target, project, (lock_path, ledger_path))
+            _no_links(rt, "project", backup, project, ())
+            backup.rename(target)
+        raise
+    return _record_managed(ledger_path, rt, "uninstall", entry, archive_id, {**result, "backup": str(backup)},
+                           f"{recovery} .skilleto/backups/{backup.name}")
+
+
 @_serialized
-def uninstall(name: str, scope: str, rt: Runtime, project) -> dict:
+def uninstall(name: str, scope: str, rt: Runtime, project, *, host=None, expected_tree=None, expected_lock=None,
+              archive_id=None, recovery=None, forget_missing=False) -> dict:
+    with _project_writer(scope, project):
+        return _uninstall(name, scope, rt, project, host, expected_tree, expected_lock, archive_id, recovery, forget_missing)
+
+
+def _uninstall(name, scope, rt, project, host, expected_tree, expected_lock, archive_id, recovery, forget_missing):
+    if ((host is not None and scope != "project") or
+            (forget_missing and host is None) or
+            (host is None and any(x is not None for x in (expected_tree, expected_lock, archive_id, recovery)))):
+        raise GateError("managed removal requires a project and explicit host")
     project_path = Path(project).resolve()
-    expected = rt.paths.skill_dir(scope, name, project_path)
+    expected = rt.paths.skill_dir(scope, name, project_path, host or "claude-code")
     lock_path = rt.paths.lock_file(scope, project_path)
     ledger_path = rt.paths.ledger_file(scope, project_path)
     _no_links(rt, scope, expected, project_path, (lock_path, ledger_path))
     lock = load_lock(lock_path)
-    entry = lock["skills"].get(name)
+    entry = lock["skills"].get(host_key(host or "claude-code", name))
     if entry is None:
         raise GateError(f"{name!r} is not in the {scope} lock; refusing to remove anything")
     if entry.get("path") != str(expected):
@@ -650,6 +872,11 @@ def uninstall(name: str, scope: str, rt: Runtime, project) -> dict:
     if not all(isinstance(entry.get(field), str) for field in ("source", "sha", "verdict")):
         raise GateError(f"the lock entry of {name!r} is incomplete; refusing to remove anything")
     _check_ledger_user(rt)
+    if host is not None:
+        return _archive_project(rt, project_path, name, host, expected, lock_path, ledger_path, lock,
+                                expected_tree, expected_lock, archive_id, recovery, forget_missing)
+    if "host" in entry:
+        raise GateError("host-managed entries require an explicit host and approved archive plan")
     if entry["source"].startswith("local:"):
         return _uninstall_adopted(name, scope, entry, expected, lock, lock_path, ledger_path, rt)
 
@@ -663,7 +890,7 @@ def uninstall(name: str, scope: str, rt: Runtime, project) -> dict:
             shutil.move(str(backup_path), str(expected))
             restored = True
 
-    del lock["skills"][name]
+    del lock["skills"][host_key("claude-code", name)]
     save_lock(lock_path, lock)
     append_ledger(ledger_path, rt.now().strftime("%Y-%m-%dT%H:%M:%SZ"), "uninstall", name,
                   entry["source"], entry["sha"], entry["verdict"], rt.user,
@@ -703,7 +930,7 @@ def _uninstall_adopted(name: str, scope: str, entry: dict, folder: Path, lock: d
     else:
         note = "folder was already missing"
 
-    del lock["skills"][name]
+    del lock["skills"][host_key("claude-code", name)]
     save_lock(lock_path, lock)
     append_ledger(ledger_path, rt.now().strftime("%Y-%m-%dT%H:%M:%SZ"), "uninstall", name,
                   entry["source"], entry["sha"], entry["verdict"], rt.user, note=note)
@@ -740,7 +967,8 @@ def audit_report(scopes, rt: Runtime, project) -> dict:
                     host_managed.append({"scope": scope, "name": child.name, "path": str(child), "entries": entries})
                 elif (child.is_dir() or child.is_symlink()) and str(child) not in tracked:
                     problems.append({"kind": "untracked", "scope": scope, "name": child.name, "path": str(child)})
-        for name, entry in lock["skills"].items():
+        for key, entry in lock["skills"].items():
+            name = key.split(":", 1)[1]
             if not isinstance(entry.get("path"), str) or not isinstance(entry.get("tree_hash"), str):
                 raise LockError(f"lock entry {name!r} has no path or tree_hash")
             path = Path(entry["path"])

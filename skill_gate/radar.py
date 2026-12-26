@@ -371,7 +371,7 @@ def installed_names(rt, project) -> set[str]:
     for scope in ("project", "user"):
         lock = load_lock(rt.paths.lock_file(scope, project_path))
         for key, entry in lock["skills"].items():
-            names.add(key.lower())
+            names.add(key.split(":", 1)[1].lower())
             skill_name = entry.get("skill_name")
             if isinstance(skill_name, str) and skill_name:
                 names.add(skill_name.lower())
@@ -403,8 +403,9 @@ def select(config: RadarConfig, discovery: Discovery, rt, project, seen: dict) -
         expected_source = "github.com/" + snapshot.repo.lower()
         for scope in ("project", "user"):
             lock = load_lock(rt.paths.lock_file(scope, project_path))
-            for name in sorted(lock["skills"]):
-                entry = lock["skills"][name]
+            for key in sorted(lock["skills"]):
+                entry = lock["skills"][key]
+                name = key.split(":", 1)[1]
                 source = entry.get("source")
                 if not isinstance(source, str) or source.lower() != expected_source:
                     continue
@@ -419,7 +420,9 @@ def select(config: RadarConfig, discovery: Discovery, rt, project, seen: dict) -
                     validate_repo_path(skill_path, name)
                 except GateError:
                     continue
-                updates.append(Candidate("update", snapshot.repo, name, skill_path, snapshot.sha, scope, installed_sha))
+                candidate = Candidate("update", snapshot.repo, name, skill_path, snapshot.sha, scope, installed_sha)
+                if candidate not in updates:
+                    updates.append(candidate)
     picks: list[Candidate] = []
     picked: set[str] = set()
     # Round-robin over repos (G4g G1): one pick per repo per round, folders in path order inside a repo.

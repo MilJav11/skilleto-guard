@@ -2,6 +2,7 @@
 
 import copy
 import json
+import os
 import unittest
 from pathlib import Path
 
@@ -71,7 +72,7 @@ class VersionAndRepositoryTest(unittest.TestCase):
 
 
 class IdentifyTest(TempDirTest):
-    def which_for(self, exe, link=True):
+    def which_for(self, exe, link=os.name != "nt"):
         if link:
             bin_dir = self.tmp / "home" / ".local" / "bin"
             bin_dir.mkdir(parents=True)
@@ -183,7 +184,7 @@ class IdentifyTest(TempDirTest):
 
     def _dangling(self):
         link = self.tmp / "dangling"
-        link.symlink_to(self.tmp / "missing-target")
+        self.make_symlink(self.tmp / "missing-target", link)
         return lambda command: str(link)
 
 

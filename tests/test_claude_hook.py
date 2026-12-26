@@ -197,6 +197,7 @@ class ProtectedPathBashTest(HookTestCase):
             "python3 -c 'open(\".claude/settings.json\", \"w\")'",
             "sed -i s/a/b/ .claude/settings.local.json",
             "echo {} > skill-gate.lock.json",
+            "echo x > .skill-gate.write.lock",
             "cat x >> docs/skills-ledger.md",
             "rm -rf ~/.local/share/skill-gate",
             "cp evil ~/.cache/skill-gate/quarantine/x",
@@ -241,6 +242,7 @@ class FileToolTest(HookTestCase):
             ("MultiEdit", {"file_path": str(self.project / ".agents/skills/x/a.md"), "edits": []}),
             ("NotebookEdit", {"notebook_path": str(self.project / ".gemini/skills/x/n.ipynb"), "new_source": ""}),
             ("Write", {"file_path": str(self.project / "skill-gate.lock.json"), "content": "{}"}),
+            ("Write", {"file_path": str(self.project / ".skill-gate.write.lock"), "content": ""}),
             ("Write", {"file_path": str(self.project / "skills-ledger.md"), "content": ""}),
             ("Write", {"file_path": str(self.ctx.data / "policy" / "default.json"), "content": "{}"}),
             ("Write", {"file_path": str(self.ctx.cache / "quarantine" / "x"), "content": ""}),
@@ -255,7 +257,15 @@ class FileToolTest(HookTestCase):
                 self.assertEqual(self.decide(tool, tool_input, cwd=self.project / ".claude"), "deny")
 
     def test_symlink_into_skill_folder_is_denied(self):
-        (self.project / "innocent").symlink_to(self.project / ".claude" / "skills", target_is_directory=True)
+        link, target = self.project / "innocent", self.project / ".claude" / "skills"
+        try:
+            link.symlink_to(target, target_is_directory=True)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != 1314:
+                raise
+            import _winapi
+            target.mkdir(parents=True, exist_ok=True)
+            _winapi.CreateJunction(str(target), str(link))
         self.assertEqual(self.decide("Write", {"file_path": str(self.project / "innocent" / "x" / "SKILL.md")}), "deny")
 
     def test_ordinary_targets_have_no_opinion(self):

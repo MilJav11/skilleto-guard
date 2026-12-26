@@ -487,6 +487,16 @@ class InstalledAndSelectTest(TempDirTest):
         ])
         self.assertEqual([c.name for c in out.picks], ["fresh"])
 
+    def test_managed_lock_keys_are_not_skill_names(self):
+        codex = self.entry("one", host="codex", install_id="a" * 32,
+                           path=str(self.project / ".agents/skills/one"))
+        for entries in ({"codex:one": codex},
+                        {"codex:one": codex, "claude-code:one": self.entry("one", host="claude-code", install_id="b" * 32)}):
+            save_lock(self.paths.lock_file("project", self.project), {"version": 2, "skills": entries})
+            self.assertEqual(installed_names(self.rt, self.project), {"one"})
+            out = self.pick(config("owner/repo"), self.snap("owner/repo", []))
+            self.assertEqual([update.name for update in out.updates], ["one"])
+
     def test_update_order_is_repo_order_then_project_before_user_then_name(self):
         self.lock("project", **{"b-skill": self.entry("b-skill", source="github.com/two/repo"),
                                 "a-skill": self.entry("a-skill", source="github.com/one/repo")})

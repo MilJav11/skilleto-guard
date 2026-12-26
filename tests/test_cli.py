@@ -299,7 +299,10 @@ class RealIoTest(unittest.TestCase):
             self.assertEqual(realio.scanner_runner(["skillspector", "--version"], 30), (5, "out", "err"))
         finally:
             realio.subprocess.run = original
-        self.assertLessEqual(set(seen["env"]), {"PATH", "HOME", "LANG", "LC_ALL"})
+        allowed = {"PATH", "HOME", "LANG", "LC_ALL"}
+        if sys.platform == "win32":
+            allowed.update({"SYSTEMROOT", "TEMP", "TMP", "USERPROFILE", "PYTHONUTF8"})
+        self.assertLessEqual(set(seen["env"]), allowed)
         self.assertEqual(seen["timeout"], 30)
 
 

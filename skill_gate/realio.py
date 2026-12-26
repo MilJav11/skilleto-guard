@@ -150,5 +150,17 @@ def download(url: str, max_bytes: int) -> bytes:
 def scanner_runner(argv: list[str], timeout: int) -> tuple[int, str, str]:
     """Run a scanner binary with a minimal environment; return (returncode, stdout, stderr)."""
     env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "LC_ALL") if k in os.environ}
+    report = None
+    if os.name == "nt":
+        env.update({k: os.environ[k] for k in ("SYSTEMROOT", "TEMP", "TMP", "USERPROFILE") if k in os.environ})
+        env["PYTHONUTF8"] = "1"
+        # SkillSpector 2.13.9 refuses --output on Windows. Capture JSON stdout
+        # verbatim into the same private per-scan directory for the usual parser.
+        if argv[1:2] == ["scan"] and argv[-2:-1] == ["--output"]:
+            report, argv = argv[-1], argv[:-2]
+    if report:
+        with open(report, "xb") as out:
+            proc = subprocess.run(argv, stdout=out, stderr=subprocess.PIPE, timeout=timeout, env=env)
+        return proc.returncode, "", proc.stderr.decode("utf-8", "replace")
     proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False, env=env)
     return proc.returncode, proc.stdout, proc.stderr

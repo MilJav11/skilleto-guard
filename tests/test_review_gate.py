@@ -407,12 +407,12 @@ class GateReviewTest(GateTestCase):
                 self.install(rt)
                 path = self.project / "skill-gate.lock.json"
                 lock = json.loads(path.read_text())
-                del lock["skills"]["demo"][field]
+                del lock["skills"]["claude-code:demo"][field]
                 path.write_text(json.dumps(lock))
                 with self.assertRaises(GateError):
                     gate.uninstall("demo", "project", rt, self.project)
                 self.assertTrue((self.project / ".claude/skills/demo/SKILL.md").is_file())
-                self.assertIn("demo", load_lock(path)["skills"])
+                self.assertIn("claude-code:demo", load_lock(path)["skills"])
                 path.unlink()
                 shutil.rmtree(self.project / ".claude")
 

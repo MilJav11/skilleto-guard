@@ -25,7 +25,7 @@ from .state import Paths
 
 SKILL_PARENTS = (".claude", ".agents", ".gemini", ".opencode", ".codex")
 SETTINGS_FILES = ("settings.json", "settings.local.json")
-STATE_FILES = ("skill-gate.lock.json", "skills-ledger.md")
+STATE_FILES = ("skill-gate.lock.json", "skills-ledger.md", ".skill-gate.write.lock")
 LAUNCHER = "skill-gate"
 FILE_TOOLS = {"Write": "file_path", "Edit": "file_path", "MultiEdit": "file_path", "NotebookEdit": "notebook_path"}
 SENSITIVE = frozenset({"install", "uninstall", "enable", "adopt", "try"})  # adopt: G4e; try: G4f F2 (owner: behind the prompt)
@@ -52,7 +52,7 @@ _PROTECTED_TEXT = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (
     r"\.config/+opencode/+skills(?![\w-])",
     r"\.claude/+settings(?:\.local)?\.json",
     r"\.claude/+plugins(?![\w-])",
-    r"(?<![\w.-])(?:skill-gate\.lock\.json|skills-ledger\.md)",
+    r"(?<![\w.-])(?:skill-gate\.lock\.json|skills-ledger\.md|\.skill-gate\.write\.lock)",
     r"/skill-gate(?=$|[\s;&|()<>'\"])",
     r"\.local/+share/+skill-gate(?![\w-])",
     r"\.cache/+skill-gate(?![\w-])",

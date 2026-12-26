@@ -43,10 +43,13 @@ class PathsTest(TempDirTest):
 
 class LockTest(TempDirTest):
     def test_missing_lock_is_empty(self):
-        self.assertEqual(load_lock(self.tmp / "none.json"), {"version": 1, "skills": {}})
+        self.assertEqual(load_lock(self.tmp / "none.json"), {"version": 2, "skills": {}})
 
     def test_invalid_locks(self):
-        for text in ["{x", "[]", json.dumps({"version": 2, "skills": {}}), json.dumps({"version": 1}),
+        for text in ["{x", "[]", json.dumps({"version": 3, "skills": {}}), json.dumps({"version": 1}),
+                     '{"version":2,"skills":{"test":{},"test":{}}}',
+                     '{"version":2,"skills":{"codex:test":{"name":"test"}}}',
+                     '{"version":2,"skills":{"claude-code:test":{"name":"other"}}}',
                      json.dumps({"version": 1, "skills": []}), json.dumps({"version": 1, "skills": {"a": 3}})]:
             path = self.tmp / "lock.json"
             path.write_text(text, encoding="utf-8")
@@ -62,7 +65,9 @@ class LockTest(TempDirTest):
         self.assertTrue(text.endswith("}\n"))
         self.assertLess(text.index('"a"'), text.index('"b"'))
         self.assertIn('\n  "skills"', text)
-        self.assertEqual(load_lock(path), lock)
+        expected = {"version": 2, "skills": {"claude-code:" + k: v for k, v in lock["skills"].items()}}
+        self.assertEqual(json.loads(text), expected)
+        self.assertEqual(load_lock(path), expected)
         self.assertEqual(os.listdir(path.parent), ["lock.json"], "no temp files left behind")
 
 

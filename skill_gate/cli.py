@@ -33,7 +33,7 @@ from .gate import try_skill as gate_try
 from .model import GateError
 from .policy import load_policy
 from .radar import run_radar
-from .state import Paths
+from .state import HOSTS, Paths
 
 POLICY_FILE = Path(__file__).resolve().parent.parent / "policy" / "default.json"
 LAUNCHER_PATH = Path(__file__).resolve().parent.parent / "bin" / "skill-gate"
@@ -74,7 +74,9 @@ def default_runtime() -> Runtime:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="skill-gate",
-                                     description="Deterministic gate for installing agent skills.")
+                                     description="Deterministic gate for installing agent skills.",
+                                     epilog="Guard writes lock v2. Reading deprecated lock v1 is supported. "
+                                            "The next successful lock write upgrades it to v2.")
     sub = parser.add_subparsers(dest="command", required=True, metavar="command")
 
     p = sub.add_parser("check", help="check a skill source without installing it")
@@ -83,6 +85,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--path", default=None)
 
     p = sub.add_parser("install", help="install a checked skill into a skill folder", allow_abbrev=False)
+    p.add_argument("--host", choices=HOSTS, help="new project copy only, tracked per host")
+    p.add_argument("--expected-verdict", choices=("PASS", "REVIEW"))
+    p.add_argument("--expected-findings", help="findings_digest from the approved check")
+    p.add_argument("--install-id", help="32 lowercase hex digits for a host-managed install")
     p.add_argument("source")
     p.add_argument("--skill", required=True)
     p.add_argument("--path", default=None)
@@ -100,7 +106,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--accept-review", action="store_true")
     p.add_argument("--override", default=None)
 
-    p = sub.add_parser("uninstall", help="remove an installed skill using the lock")
+    p = sub.add_parser("uninstall", help="remove an installed skill using the lock", allow_abbrev=False)
+    p.add_argument("--host", choices=HOSTS)
+    p.add_argument("--expected-tree")
+    p.add_argument("--expected-lock")
+    p.add_argument("--archive-id", "--operation-id")
+    p.add_argument("--forget-missing", action="store_true", help="remove only a managed record whose folder is missing")
+    p.add_argument("--recovery", choices=("backup", "atomic"))
     p.add_argument("name")
     p.add_argument("--scope", required=True, choices=("project", "user"))
     p.add_argument("--project", default=".")
@@ -244,8 +256,12 @@ def _cmd_check(args, rt, stdout, stderr) -> int:
 
 def _cmd_install(args, rt, stdout, stderr) -> int:
     entry = gate_install(args.source, args.skill, args.scope, args.token, rt, args.project,
-                         accept_review=args.accept_review, path=args.path, override=args.override)
+                         accept_review=args.accept_review, path=args.path, override=args.override,
+                         host=args.host, expected_verdict=args.expected_verdict, install_id=args.install_id,
+                         expected_findings=args.expected_findings)
     _emit(entry, stdout)
+    for warning in entry.get("warnings", []):
+        print(f"skill-gate: installation committed with warning: {warning}", file=stderr)
     if "override" in entry:
         print(f"installed {entry['name']} ({entry['verdict']}, owner override) into {entry['path']}", file=stderr)
     else:
@@ -280,8 +296,15 @@ def _cmd_adopt(args, rt, stdout, stderr) -> int:
 
 
 def _cmd_uninstall(args, rt, stdout, stderr) -> int:
-    result = gate_uninstall(args.name, args.scope, rt, args.project)
+    result = gate_uninstall(args.name, args.scope, rt, args.project, host=args.host,
+                            expected_tree=args.expected_tree, expected_lock=args.expected_lock,
+                            archive_id=args.archive_id, recovery=args.recovery, forget_missing=args.forget_missing)
     _emit(result, stdout)
+    for warning in result.get("warnings", []):
+        print(f"skill-gate: removal committed with warning: {warning}", file=stderr)
+    if result.get("forgotten"):
+        print(f"forgot missing {result['name']} in project scope", file=stderr)
+        return 0
     print(f"uninstalled {result['name']} from {result['scope']} scope", file=stderr)
     if result.get("moved_to"):  # G4f F1: an adopted folder is kept in the backups folder
         print(f"the folder was moved to {result['moved_to']} (not deleted)", file=stderr)
